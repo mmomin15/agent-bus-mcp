@@ -12,6 +12,11 @@ license = { text = "MIT" }
 requires-python = ">=3.9"
 dependencies = []
 
+[project.optional-dependencies]
+# The README's test command (pytest tests/ -v) needs this. Install with:
+#   uv pip install --python .venv/bin/python -e ".[dev]"
+dev = ["pytest>=8.0"]
+
 [project.scripts]
 agent-bus = "agent_bus.cli:main"
 agent-bus-server = "agent_bus.server:main"

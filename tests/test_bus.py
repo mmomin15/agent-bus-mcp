@@ -284,3 +284,103 @@ def test_bus_send_content_and_message_prefers_longer(temp_db):
     assert len(inbox) == 1
     assert inbox[0]["content"] == "This is the long detailed body content with specs."
 
+
+# --- Claude Code per-session identity -------------------------------------
+# Regression: every Claude Code session used to auto-register under the single
+# hard-coded id "coordinator". Because agents.agent_id is a PRIMARY KEY, each
+# new session overwrote the previous one's doorbell, so concurrent sessions
+# were impossible to tell apart and shared one inbox.
+
+
+@pytest.fixture
+def claude_env(tmp_path, monkeypatch):
+    """Simulate a Claude Code session: socket path + session identity.
+
+    A plain file is enough: _auto_register only checks os.path.exists() on the
+    socket path. Real UDS delivery is covered by test_doorbell_manager_and_claude_uds.
+    """
+    sock_path = str(tmp_path / "session.sock")
+    Path(sock_path).write_text("")
+
+    monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", sock_path)
+    monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", "tok-abc")
+    monkeypatch.setenv(
+        "CLAUDE_CODE_SESSION_ID", "69846469-d8ea-4a63-a4a5-ac02d445e73c"
+    )
+    monkeypatch.setenv(
+        "CLAUDE_PROJECT_DIR", "/Volumes/HY2TB/projects/lighter-live-trader"
+    )
+    monkeypatch.delenv("AGENT_BUS_AGENT_ID", raising=False)
+    monkeypatch.delenv("AGENT_BUS_FRAMEWORK", raising=False)
+
+    return sock_path
+
+
+def test_claude_session_registers_under_unique_agent_id(temp_db, claude_env):
+    server = MCPServer(db=temp_db)
+
+    assert server.current_agent_id == "claude-lighter-live-69846469"
+
+    agent = temp_db.get_agent("claude-lighter-live-69846469")
+    assert agent is not None
+    assert agent["framework"] == "claude-code"
+    # The native UDS doorbell must survive: a "file" doorbell would resolve to
+    # the *sender's* socket and misdeliver the wakeup.
+    assert agent["doorbell_type"] == "claude"
+    target = json.loads(agent["doorbell_target"])
+    assert target["socket"] == claude_env
+    assert target["token"] == "tok-abc"
+
+
+def test_two_claude_sessions_do_not_collide(temp_db, claude_env, monkeypatch):
+    first = MCPServer(db=temp_db).current_agent_id
+
+    monkeypatch.setenv(
+        "CLAUDE_CODE_SESSION_ID", "a1b2c3d4-0000-0000-0000-000000000000"
+    )
+    second = MCPServer(db=temp_db).current_agent_id
+
+    assert first != second
+    assert temp_db.get_agent(first) is not None
+    assert temp_db.get_agent(second) is not None
+
+
+def test_claude_keeps_legacy_coordinator_alias(temp_db, claude_env):
+    """Older peers still address Claude sessions as "coordinator"."""
+    server = MCPServer(db=temp_db)
+
+    legacy = temp_db.get_agent("coordinator")
+    assert legacy is not None
+    assert legacy["doorbell_target"] == temp_db.get_agent(
+        server.current_agent_id
+    )["doorbell_target"]
+
+
+def test_explicit_override_keeps_claude_doorbell(temp_db, claude_env, monkeypatch):
+    """Regression: the AGENT_BUS_AGENT_ID override used to downgrade a Claude
+    session to a passive .bell file, so its doorbell resolved to the sender."""
+    monkeypatch.setenv("AGENT_BUS_AGENT_ID", "claude-lighter-69846469")
+    monkeypatch.setenv("AGENT_BUS_FRAMEWORK", "claude-code")
+
+    server = MCPServer(db=temp_db)
+    assert server.current_agent_id == "claude-lighter-69846469"
+
+    agent = temp_db.get_agent("claude-lighter-69846469")
+    assert agent["doorbell_type"] == "claude"
+    assert json.loads(agent["doorbell_target"])["socket"] == claude_env
+
+
+def test_explicit_override_non_claude_framework_unchanged(
+    temp_db, claude_env, monkeypatch
+):
+    """A DSH session with a Claude socket in the environment keeps its own bell."""
+    monkeypatch.setenv("AGENT_BUS_AGENT_ID", "deepseek-coder")
+    monkeypatch.setenv("AGENT_BUS_FRAMEWORK", "dsh")
+
+    MCPServer(db=temp_db)
+
+    agent = temp_db.get_agent("deepseek-coder")
+    assert agent["framework"] == "dsh"
+    assert agent["doorbell_type"] == "dsh"
+    assert agent["doorbell_target"].endswith("deepseek-coder.bell")
+

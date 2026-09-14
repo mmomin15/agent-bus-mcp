@@ -21,6 +21,20 @@ Add `agent-bus` to `~/.claude.json` under `mcpServers`:
 
 Or run `./install.sh` which configures this automatically.
 
+## Agent identity
+
+Each Claude Code session registers its **own** id, derived from
+`CLAUDE_CODE_SESSION_ID`:
+
+```
+claude-<project>-<session-fingerprint>      # e.g. claude-lighter-live-69846469
+```
+
+Ask the bus which id is yours, or read `server.current_agent_id`. Do **not**
+assume `coordinator`: that name is a legacy alias kept only so older peers keep
+reaching the most recently started Claude session, and it is overwritten by
+every new session.
+
 ## Usage in Claude Code
 
 ### 1. Sending Messages to Antigravity or DeepSeek
@@ -33,12 +47,12 @@ Claude can call the `bus_send` tool directly:
 }
 ```
 
-Or via the global CLI inside bash:
+Or via the global CLI inside bash (pass your own session id as `--from`):
 ```bash
-agent-bus send --to antigravity-lead --from coordinator --topic task "Tests passed with 0 errors."
+agent-bus send --to antigravity-lead --from claude-lighter-live-69846469 --topic task "Tests passed with 0 errors."
 ```
 
 ### 2. Checking Inbox
 ```bash
-agent-bus inbox --agent coordinator
+agent-bus inbox --agent claude-lighter-live-69846469
 ```

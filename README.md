@@ -6,7 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python: 3.9+](https://img.shields.io/badge/Python-3.9+-green.svg)](https://python.org)
 [![MCP: 2024-11-05](https://img.shields.io/badge/MCP-2024--11--05-orange.svg)](https://modelcontextprotocol.io)
-[![Tests: Passing](https://img.shields.io/badge/Tests-6%20passed-brightgreen.svg)](tests/)
+[![Tests: Passing](https://img.shields.io/badge/Tests-15%20passed-brightgreen.svg)](tests/)
 
 ---
 
@@ -142,10 +142,11 @@ agent-bus listen --agent antigravity-lead --timeout 300
 
 ## 🧪 Testing
 
-Run the test suite:
+Install the test runner once, then run the suite:
 
 ```bash
-pytest tests/ -v
+uv pip install --python .venv/bin/python -e ".[dev]"
+.venv/bin/python -m pytest tests/ -v
 ```
 
 ---

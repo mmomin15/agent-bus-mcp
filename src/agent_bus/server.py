@@ -6,6 +6,7 @@ Implements Model Context Protocol (MCP) JSON-RPC 2.0 over stdio.
 
 import sys
 import os
+import re
 import time
 import json
 from typing import Dict, Any, Optional
@@ -21,6 +22,11 @@ from agent_bus.db import Database
 from agent_bus.doorbells import DoorbellManager
 
 
+# Claude Code sessions were historically all registered under this single id.
+# It is kept as an alias so peers that predate per-session ids still connect.
+LEGACY_CLAUDE_AGENT_ID = "coordinator"
+
+
 class MCPServer:
     def __init__(self, db: Optional[Database] = None):
         self.db = db or Database()
@@ -28,14 +34,69 @@ class MCPServer:
         self.current_agent_id = "anonymous"
         self._auto_register()
 
+    @staticmethod
+    def _project_slug(max_len: int = 12) -> str:
+        """Short, readable project hint used when building Claude session ids."""
+        raw = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+        name = os.path.basename(str(raw).rstrip("/")) or ""
+        name = re.sub(r"[^A-Za-z0-9]+", "-", name).strip("-").lower()
+        if not name or len(name) <= max_len:
+            return name
+        # Truncate on a segment boundary so the hint stays a whole word.
+        slug = ""
+        for part in name.split("-"):
+            candidate = f"{slug}-{part}" if slug else part
+            if len(candidate) > max_len:
+                break
+            slug = candidate
+        return slug or name[:max_len]
+
+    @classmethod
+    def _claude_session_agent_id(cls) -> str:
+        """Unique, session-stable id for a Claude Code session.
+
+        Every session exports CLAUDE_CODE_SESSION_ID. Keying on it keeps
+        concurrent sessions addressable; the previous hard-coded id made them
+        all overwrite the same primary key.
+        """
+        session_id = (os.environ.get("CLAUDE_CODE_SESSION_ID") or "").strip()
+        fingerprint = session_id.split("-", 1)[0][:8] if session_id else ""
+        if not fingerprint:
+            fingerprint = f"{os.getpid():x}"
+        slug = cls._project_slug()
+        return f"claude-{slug}-{fingerprint}" if slug else f"claude-{fingerprint}"
+
+    @staticmethod
+    def _claude_doorbell_target(sock: str) -> str:
+        return json.dumps({
+            "socket": sock,
+            "token": os.environ.get("CLAUDE_CODE_MESSAGING_TOKEN") or ""
+        })
+
     def _auto_register(self):
         """Auto-detect host agent runtime environment and bind doorbell/identity."""
         try:
+            cc_sock = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET")
+            cc_sock_live = bool(cc_sock) and os.path.exists(cc_sock)
+
             # 0. Explicit Environment Override
             agent_id = os.environ.get("AGENT_BUS_AGENT_ID")
             framework = os.environ.get("AGENT_BUS_FRAMEWORK")
             if agent_id:
                 self.current_agent_id = agent_id
+                fw = (framework or "").lower()
+                if cc_sock_live and "dsh" not in fw and "antigravity" not in fw:
+                    # Claude Code: keep the native UDS doorbell. Degrading to a
+                    # "file" doorbell produces a .bell path, which the Claude
+                    # doorbell resolves against the *sender's* environment and
+                    # would deliver the wakeup to the wrong session.
+                    self.db.register_agent(
+                        agent_id=agent_id,
+                        framework=framework or "claude-code",
+                        doorbell_type="claude",
+                        doorbell_target=self._claude_doorbell_target(cc_sock)
+                    )
+                    return
                 bell_path = Path.home() / ".agent-bus" / "doorbells" / f"{agent_id}.bell"
                 self.db.register_agent(
                     agent_id=agent_id,
@@ -46,17 +107,25 @@ class MCPServer:
                 return
 
             # 1. Claude Code Detection (UDS Socket + Token)
-            cc_sock = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET")
-            cc_token = os.environ.get("CLAUDE_CODE_MESSAGING_TOKEN")
-            if cc_sock and os.path.exists(cc_sock):
-                self.current_agent_id = "coordinator"
-                target = json.dumps({"socket": cc_sock, "token": cc_token or ""})
+            if cc_sock_live:
+                agent_id = self._claude_session_agent_id()
+                self.current_agent_id = agent_id
+                target = self._claude_doorbell_target(cc_sock)
                 self.db.register_agent(
-                    agent_id="coordinator",
+                    agent_id=agent_id,
                     framework="claude-code",
                     doorbell_type="claude",
                     doorbell_target=target
                 )
+                # Legacy alias, so peers that still address Claude sessions as
+                # "coordinator" keep reaching a live session.
+                if agent_id != LEGACY_CLAUDE_AGENT_ID:
+                    self.db.register_agent(
+                        agent_id=LEGACY_CLAUDE_AGENT_ID,
+                        framework="claude-code",
+                        doorbell_type="claude",
+                        doorbell_target=target
+                    )
                 return
 
             # 2. DeepSeek Harness (DSH) Detection
@@ -100,7 +169,7 @@ class MCPServer:
                     "properties": {
                         "to": {
                             "type": "string",
-                            "description": "Target agent ID (e.g. 'coordinator', 'deepseek-coder', 'antigravity-lead')"
+                            "description": "Target agent ID (e.g. 'claude-lighter-live-69846469', 'deepseek-coder', 'antigravity-lead'). Claude Code sessions register a per-session id; 'coordinator' remains as a legacy alias pointing at the most recent Claude session."
                         },
                         "message": {
                             "type": "string",
