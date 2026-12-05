@@ -1,6 +1,6 @@
 # OpenAI Codex Integration Guide
 
-Requires Codex >= 0.174 (hooks are a stable feature there).
+Requires Codex >= 0.174 (hooks are stable; the custom status line is experimental).
 
 ## Setup
 
@@ -31,6 +31,12 @@ belongs to the Codex thread, so `codex resume` keeps it and a new thread starts 
 - If `codex` is not on the MCP server's PATH, delivery falls back to the file doorbell and the
   next hook invocation.
 
-## Not yet implemented
+## Status line
 
-Status-line identity display (Codex uses an MCP status-line provider).
+Codex renders a custom footer from an MCP resource. `agent-bus hooks install --harness codex`
+configures everything in `~/.codex/config.toml`: the `agent-bus` MCP server,
+`[features] tui_extensions_statusline = true`, and
+`[tui] status_line_provider = { server = "agent-bus", tool = "statusline" }`.
+The server serves `ui://agent-bus/statusline`; Codex passes the thread id and the footer shows
+`<icon> <role>` (or `⚠ 未设身份`). Restart Codex after installing; if the footer is empty, pick the
+provider in `/statusline` (the feature is experimental, see `/experimental`).

@@ -622,26 +622,50 @@ def cmd_hooks_install(args: argparse.Namespace, db: Database) -> int:
     print("   events: SessionStart, UserPromptSubmit, Stop")
     print("   command: %s" % command)
     if harness == "codex":
-        _enable_codex_hooks_feature()
+        _configure_codex()
     return 0
 
 
-def _enable_codex_hooks_feature() -> None:
-    """Codex only runs hooks when [features] hooks = true."""
+def _toml_ensure(text: str, table: str, lines: list) -> str:
+    """Make sure ``table`` has each ``key = value`` line; never overwrite a key."""
     import re
 
+    header = re.search(r"(?m)^\[%s\]\s*$" % re.escape(table), text)
+    if not header:
+        return text.rstrip("\n") + "\n\n[%s]\n%s\n" % (table, "\n".join(lines))
+    end = re.search(r"(?m)^\[", text[header.end():])
+    body_end = header.end() + end.start() if end else len(text)
+    body = text[header.end():body_end]
+    missing = [
+        ln for ln in lines if not re.search(r"(?m)^\s*%s\s*=" % re.escape(ln.split("=")[0].strip()), body)
+    ]
+    if not missing:
+        return text
+    return text[: header.end()] + "\n" + "\n".join(missing) + text[header.end():]
+
+
+def _configure_codex() -> None:
+    """Codex: enable hooks, register the MCP server, and use it as status line."""
     cfg = Path.home() / ".codex" / "config.toml"
     text = cfg.read_text(encoding="utf-8") if cfg.exists() else ""
-    if re.search(r"(?m)^\s*hooks\s*=\s*true\s*$", text):
-        print("   config.toml: features.hooks already enabled")
+    lib = str(Path.home() / ".agent-bus" / "lib")
+    out = text
+    out = _toml_ensure(out, "features", ["hooks = true", "tui_extensions_statusline = true"])
+    out = _toml_ensure(
+        out,
+        "mcp_servers.agent-bus",
+        ['command = "/usr/bin/python3"', 'args = ["-m", "agent_bus.server"]'],
+    )
+    out = _toml_ensure(out, "mcp_servers.agent-bus.env", ['PYTHONPATH = "%s"' % lib])
+    out = _toml_ensure(
+        out, "tui", ['status_line_provider = { server = "agent-bus", tool = "statusline" }']
+    )
+    if out == text:
+        print("   config.toml: already configured")
         return
     _backup(cfg)
-    if re.search(r"(?m)^\[features\]\s*$", text):
-        text = re.sub(r"(?m)^\[features\]\s*$", "[features]\nhooks = true", text, count=1)
-    else:
-        text = text.rstrip("\n") + "\n\n[features]\nhooks = true\n"
-    cfg.write_text(text, encoding="utf-8")
-    print("   config.toml: enabled [features] hooks = true")
+    cfg.write_text(out, encoding="utf-8")
+    print("   config.toml: hooks, agent-bus MCP server and status line provider configured")
 
 
 def _cmd_hooks(args: argparse.Namespace, db: Database) -> int:

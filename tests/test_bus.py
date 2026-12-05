@@ -1101,3 +1101,42 @@ def test_codex_doorbell_uses_codex_queue(monkeypatch, tmp_path):
     res = cx.CodexDoorbell().ring({"agent_id": "reviewer", "session_id": "thr-1"}, "hi")
     assert res.pushed and res.method == "codex-queue"
     assert calls[0][:5] == ["/bin/codex", "queue", "--resume", "--thread", "thr-1"]
+
+
+def test_toml_ensure_is_idempotent_and_keeps_existing_keys():
+    from agent_bus.cli import _toml_ensure
+
+    base = '[features]\nhooks = false\n\n[tui]\nx = 1\n'
+    out = _toml_ensure(base, "features", ["hooks = true", "tui_extensions_statusline = true"])
+    assert "hooks = false" in out and "hooks = true" not in out
+    assert "tui_extensions_statusline = true" in out
+    out = _toml_ensure(out, "mcp_servers.agent-bus", ['command = "x"'])
+    assert out.count("[mcp_servers.agent-bus]") == 1
+    assert _toml_ensure(out, "tui", ["x = 2"]) == out
+
+
+def test_statusline_resource_renders_claimed_role(temp_db):
+    import json as _json
+    from agent_bus.constants import STATUSLINE_URI
+    from agent_bus.server import MCPServer
+
+    srv = MCPServer(db=temp_db)
+    temp_db.set_claim("thr-9", "reviewer")
+
+    def read(thread_id):
+        req = {
+            "id": 1,
+            "method": "resources/read",
+            "params": {
+                "uri": STATUSLINE_URI,
+                "_meta": {"com.openai/codex-statusline-state": {"thread": {"id": thread_id}}},
+            },
+        }
+        res = srv.handle_request(req)["result"]["contents"][0]
+        assert res["mimeType"] == "application/json" and res["uri"] == STATUSLINE_URI
+        return _json.loads(res["text"])
+
+    tools = {t["name"]: t for t in srv.get_tools_schema()}
+    assert tools["statusline"]["_meta"]["openai/ui"]["entrypoints"]["statusline"]["resourceUri"] == STATUSLINE_URI
+    assert read("nobody") == {"type": "text", "children": ["⚠ 未设身份"]}
+    assert read("thr-9") == {"type": "text", "children": ["🔍 reviewer"]}

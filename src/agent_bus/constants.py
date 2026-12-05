@@ -72,3 +72,4 @@ MAX_WAIT_SECONDS = 45
 # alias, but resolve it at send time to the most recently active session
 # instead of letting a stale row capture every message.
 LEGACY_CLAUDE_ALIAS = "coordinator"
+STATUSLINE_URI = "ui://agent-bus/statusline"

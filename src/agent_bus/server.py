@@ -30,6 +30,7 @@ from agent_bus.constants import (  # noqa: E402
     MAX_INBOX_LIMIT,
     MAX_WAIT_SECONDS,
     SERVER_VERSION,
+    STATUSLINE_URI,
     TRUST_POLICY_OPEN,
     TRUST_POLICY_VERIFIED_ONLY,
     TRUST_UNVERIFIED,
@@ -457,7 +458,23 @@ class MCPServer:
                 "description": "Bus statistics and platform capabilities.",
                 "inputSchema": {"type": "object", "properties": {}},
             },
+            {
+                "name": "statusline",
+                "description": "Codex status line provider: shows this thread's agent-bus role.",
+                "inputSchema": {"type": "object", "properties": {}},
+                "_meta": {
+                    "openai/ui": {"entrypoints": {"statusline": {"resourceUri": STATUSLINE_URI}}}
+                },
+            },
         ]
+
+    def statusline_text(self, session_id: Optional[str]) -> str:
+        """One-line identity for a harness status bar (Codex MCP provider)."""
+        agent_id = self.db.get_claim(session_id) if session_id else None
+        if not agent_id:
+            return "⚠ 未设身份"
+        role = self.db.get_role(agent_id) or {}
+        return "%s %s" % (role.get("icon") or "👤", agent_id)
 
     # ---------------------------------------------------------------- tools
     @staticmethod
@@ -829,7 +846,7 @@ class MCPServer:
                     "protocolVersion": req.get("params", {}).get(
                         "protocolVersion", "2024-11-05"
                     ),
-                    "capabilities": {"tools": {}},
+                    "capabilities": {"tools": {}, "resources": {}},
                     "serverInfo": {"name": "agent-bus", "version": SERVER_VERSION},
                 },
             }
@@ -850,6 +867,32 @@ class MCPServer:
                         {"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}
                     ],
                     "isError": "error" in result,
+                },
+            }
+        if method == "resources/list":
+            res = [{"uri": STATUSLINE_URI, "name": "statusline", "mimeType": "application/json"}]
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": res}}
+        if method == "resources/read":
+            params = req.get("params") or {}
+            if params.get("uri") != STATUSLINE_URI:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32002, "message": "Unknown resource: %s" % params.get("uri")},
+                }
+            state = (params.get("_meta") or {}).get("com.openai/codex-statusline-state") or {}
+            tree = {"type": "text", "children": [self.statusline_text((state.get("thread") or {}).get("id"))]}
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "contents": [
+                        {
+                            "uri": STATUSLINE_URI,
+                            "mimeType": "application/json",
+                            "text": json.dumps(tree, ensure_ascii=False),
+                        }
+                    ]
                 },
             }
         if method == "ping":
