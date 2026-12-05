@@ -43,6 +43,15 @@ from agent_bus.platform_info import capabilities  # noqa: E402
 from agent_bus.security import load_token, save_token  # noqa: E402
 
 
+def _dump_state(state: Dict[str, Any]) -> None:
+    """Keep the latest Codex snapshot for debugging (like the Antigravity payload dump)."""
+    try:
+        path = Path.home() / ".agent-bus" / "last-statusline-codex.json"
+        path.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+    except OSError:
+        pass
+
+
 class MCPServer:
     def __init__(self, db: Optional[Database] = None):
         self.db = db or Database()
@@ -894,6 +903,7 @@ class MCPServer:
                 }
             state = (params.get("_meta") or {}).get("com.openai/codex-statusline-state") or {}
             try:
+                _dump_state(state)
                 tree = self.statusline_tree(state)
             except Exception as exc:  # never let a rendering bug blank the footer
                 sys.stderr.write("[agent-bus] statusline error: %s\n" % exc)

@@ -1160,3 +1160,15 @@ def test_statusline_resource_renders_claimed_role(temp_db):
     out = texts("thr-9", thread=snap)
     assert out[-1] == "🔍 reviewer"
     assert "🤖 GPT-6.2 · high" in out and "📊 124k/1m (12%)" in out and "💰 $1.50" in out
+
+
+def test_codex_cache_hit_rates_overall_and_recent():
+    from agent_bus import codex_statusline as cs
+
+    cs._CACHE_SEEN.clear()
+    snap = lambda read, other: {"cache_read_input_tokens": read, "cache_write_input_tokens": 0, "other_input_tokens": other}
+    assert cs._cache_rates("t", snap(900, 100)) == (90.0, None)  # first reading: no delta yet
+    overall, recent = cs._cache_rates("t", snap(1700, 300))  # +800 read of +1000 input
+    assert round(overall) == 85 and round(recent) == 80
+    assert cs._cache_rates("t", snap(1700, 300))[1] == recent  # unchanged poll keeps the last value
+    assert cs._cache_rates("t", {}) is None

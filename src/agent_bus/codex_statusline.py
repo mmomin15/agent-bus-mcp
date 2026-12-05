@@ -14,6 +14,9 @@ from typing import Any, Dict, List, Optional
 
 _STATE_ICON = {"working": "⚙", "thinking": "💭", "waiting": "⏳", "starting": "…", "ready": "✔"}
 _BRANCH_CACHE: Dict[str, Any] = {}
+# thread id -> (cache_read, input, recent_rate): the footer is polled every second,
+# so the delta between two different readings is the "recent" cache hit rate.
+_CACHE_SEEN: Dict[str, Any] = {}
 
 
 def _git_branch(cwd: str) -> str:
@@ -56,6 +59,24 @@ def _window(minutes: Optional[int]) -> str:
     if minutes % 60 == 0:
         return "%dh" % (minutes // 60)
     return "%dm" % minutes
+
+
+def _cache_rates(thread_id: str, total: Dict[str, Any]) -> Optional[tuple]:
+    """(overall %, recent % or None) of input tokens served from the prompt cache."""
+    read = total.get("cache_read_input_tokens")
+    if read is None:
+        return None
+    parts = [total.get(k) or 0 for k in ("cache_read_input_tokens", "cache_write_input_tokens", "other_input_tokens")]
+    inp = sum(parts) if sum(parts) > 0 else (total.get("total_input_tokens") or 0)
+    if inp <= 0:
+        return None
+    prev = _CACHE_SEEN.get(thread_id)
+    recent = prev[2] if prev else None
+    if prev and (read, inp) != prev[:2] and inp > prev[1]:
+        recent = max(0.0, min(1.0, (read - prev[0]) / (inp - prev[1])))
+    if not prev or (read, inp) != prev[:2]:
+        _CACHE_SEEN[thread_id] = (read, inp, recent)
+    return read / inp * 100, (recent * 100 if recent is not None else None)
 
 
 def _pct_color(pct: Optional[float]) -> str:
@@ -106,6 +127,16 @@ def build(state: Dict[str, Any], identity_text: str, identity_ok: bool) -> Dict[
         if pct is not None:
             text += " (%d%%)" % round(pct)
         segs.append(_seg(text, _pct_color(pct)))
+
+    rates = _cache_rates(str(thread.get("id") or ""), usage.get("total") or {})
+    if rates:
+        overall, recent = rates
+        text = "💾 总%d%%" % round(overall)
+        if recent is not None:
+            text += "·近%d%%" % round(recent)
+            if recent >= 90:
+                text += " 🔥"
+        segs.append(_seg(text, "green" if (recent if recent is not None else overall) >= 70 else "yellow"))
 
     cost = (usage.get("cost") or {}).get("total_cost_usd")
     if cost is not None:
