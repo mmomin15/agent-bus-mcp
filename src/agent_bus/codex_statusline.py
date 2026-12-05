@@ -12,7 +12,19 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-_STATE_ICON = {"working": "⚙", "thinking": "💭", "waiting": "⏳", "starting": "…", "ready": "✔"}
+_STATE_LABEL = {
+    "working": "⚙ 执行中",
+    "thinking": "💭 思考中",
+    "waiting": "⏳ 等待确认",
+    "starting": "… 启动中",
+    "ready": "✔ 空闲",
+}
+_APPROVAL_LABEL = {
+    "on-request": "按需确认",
+    "untrusted": "多数需确认",
+    "granular": "分项确认",
+    "never": "不确认",
+}
 _BRANCH_CACHE: Dict[str, Any] = {}
 # thread id -> (cache_read, input, recent_rate): the footer is polled every second,
 # so the delta between two different readings is the "recent" cache hit rate.
@@ -105,8 +117,8 @@ def build(state: Dict[str, Any], identity_text: str, identity_ok: bool) -> Dict[
     segs: List[Dict[str, Any]] = []
 
     run_state = (thread.get("agent") or {}).get("state")
-    if run_state in _STATE_ICON:
-        segs.append(_seg("%s %s" % (_STATE_ICON[run_state], run_state), "status-state"))
+    if run_state in _STATE_LABEL:
+        segs.append(_seg(_STATE_LABEL[run_state], "status-state"))
 
     if model.get("display_name"):
         name = model["display_name"]
@@ -157,7 +169,9 @@ def build(state: Dict[str, Any], identity_text: str, identity_ok: bool) -> Dict[
 
     approval = (thread.get("approval") or {}).get("policy")
     if approval:
-        segs.append(_seg("🛡 " + approval, "yellow" if approval == "never" else "status-mode"))
+        segs.append(
+            _seg("🛡 " + _APPROVAL_LABEL.get(approval, approval), "yellow" if approval == "never" else "status-mode")
+        )
 
     segs.append(_seg(identity_text, "green" if identity_ok else "yellow", bold=True))
     return {"type": "row", "props": {"gap": 2}, "children": segs}

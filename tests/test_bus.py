@@ -1150,6 +1150,7 @@ def test_statusline_resource_renders_claimed_role(temp_db):
     assert texts("nobody")[-1] == "⚠ 未设身份"
     snap = {
         "agent": {"state": "working"},
+        "approval": {"policy": "never", "reviewer": "user"},
         "model": {"display_name": "GPT-6.2", "reasoning_level": "high"},
         "workspace": {"cwd": "/nonexistent-dir"},
         "usage": {
@@ -1159,6 +1160,7 @@ def test_statusline_resource_renders_claimed_role(temp_db):
     }
     out = texts("thr-9", thread=snap)
     assert out[-1] == "🔍 reviewer"
+    assert "⚙ 执行中" in out and "🛡 不确认" in out
     assert "🤖 GPT-6.2 · high" in out and "📊 124k/1m (12%)" in out and "💰 $1.50" in out
 
 
