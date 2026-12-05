@@ -463,7 +463,9 @@ class MCPServer:
                 "description": "Codex status line provider: shows this thread's agent-bus role.",
                 "inputSchema": {"type": "object", "properties": {}},
                 "_meta": {
-                    "openai/ui": {"entrypoints": {"statusline": {"resourceUri": STATUSLINE_URI}}}
+                    "openai/ui": {
+                        "entrypoints": [{"type": "statusline", "resourceUri": STATUSLINE_URI}]
+                    }
                 },
             },
         ]

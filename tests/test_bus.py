@@ -1137,6 +1137,8 @@ def test_statusline_resource_renders_claimed_role(temp_db):
         return _json.loads(res["text"])
 
     tools = {t["name"]: t for t in srv.get_tools_schema()}
-    assert tools["statusline"]["_meta"]["openai/ui"]["entrypoints"]["statusline"]["resourceUri"] == STATUSLINE_URI
+    assert tools["statusline"]["_meta"]["openai/ui"]["entrypoints"] == [
+        {"type": "statusline", "resourceUri": STATUSLINE_URI}
+    ]
     assert read("nobody") == {"type": "text", "children": ["⚠ 未设身份"]}
     assert read("thr-9") == {"type": "text", "children": ["🔍 reviewer"]}
