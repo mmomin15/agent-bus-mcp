@@ -36,7 +36,7 @@ from agent_bus.constants import (  # noqa: E402
     TRUST_UNVERIFIED,
     TRUST_VERIFIED,
 )
-from agent_bus import identity, procmap  # noqa: E402
+from agent_bus import codex_statusline, identity, procmap  # noqa: E402
 from agent_bus.db import Database  # noqa: E402
 from agent_bus.doorbells import DoorbellManager  # noqa: E402
 from agent_bus.platform_info import capabilities  # noqa: E402
@@ -470,13 +470,14 @@ class MCPServer:
             },
         ]
 
-    def statusline_text(self, session_id: Optional[str]) -> str:
-        """One-line identity for a harness status bar (Codex MCP provider)."""
+    def statusline_tree(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        """Codex footer: role plus the usage/model info Codex puts in its snapshot."""
+        session_id = (state.get("thread") or {}).get("id")
         agent_id = self.db.get_claim(session_id) if session_id else None
-        if not agent_id:
-            return "⚠ 未设身份"
-        role = self.db.get_role(agent_id) or {}
-        return "%s %s" % (role.get("icon") or "👤", agent_id)
+        if agent_id:
+            role = self.db.get_role(agent_id) or {}
+            return codex_statusline.build(state, "%s %s" % (role.get("icon") or "👤", agent_id), True)
+        return codex_statusline.build(state, "⚠ 未设身份", False)
 
     # ---------------------------------------------------------------- tools
     @staticmethod
@@ -883,7 +884,11 @@ class MCPServer:
                     "error": {"code": -32002, "message": "Unknown resource: %s" % params.get("uri")},
                 }
             state = (params.get("_meta") or {}).get("com.openai/codex-statusline-state") or {}
-            tree = {"type": "text", "children": [self.statusline_text((state.get("thread") or {}).get("id"))]}
+            try:
+                tree = self.statusline_tree(state)
+            except Exception as exc:  # never let a rendering bug blank the footer
+                sys.stderr.write("[agent-bus] statusline error: %s\n" % exc)
+                tree = {"type": "text", "children": ["⚠ agent-bus"]}
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,

@@ -1123,13 +1123,15 @@ def test_statusline_resource_renders_claimed_role(temp_db):
     srv = MCPServer(db=temp_db)
     temp_db.set_claim("thr-9", "reviewer")
 
-    def read(thread_id):
+    def read(thread_id, thread=None):
         req = {
             "id": 1,
             "method": "resources/read",
             "params": {
                 "uri": STATUSLINE_URI,
-                "_meta": {"com.openai/codex-statusline-state": {"thread": {"id": thread_id}}},
+                "_meta": {
+                    "com.openai/codex-statusline-state": {"thread": {"id": thread_id, **(thread or {})}}
+                },
             },
         }
         res = srv.handle_request(req)["result"]["contents"][0]
@@ -1140,5 +1142,21 @@ def test_statusline_resource_renders_claimed_role(temp_db):
     assert tools["statusline"]["_meta"]["openai/ui"]["entrypoints"] == [
         {"type": "statusline", "resourceUri": STATUSLINE_URI}
     ]
-    assert read("nobody") == {"type": "text", "children": ["⚠ 未设身份"]}
-    assert read("thr-9") == {"type": "text", "children": ["🔍 reviewer"]}
+    def texts(thread_id, **extra):
+        tree = read(thread_id, extra.get('thread'))
+        assert tree["type"] == "row" and tree["props"]["gap"] >= 0
+        return [n["children"][0] for n in tree["children"]]
+
+    assert texts("nobody")[-1] == "⚠ 未设身份"
+    snap = {
+        "agent": {"state": "working"},
+        "model": {"display_name": "GPT-6.2", "reasoning_level": "high"},
+        "workspace": {"cwd": "/nonexistent-dir"},
+        "usage": {
+            "context": {"used_tokens": 124000, "context_window_size": 1000000, "used_percentage": 12.4},
+            "cost": {"total_cost_usd": 1.5},
+        },
+    }
+    out = texts("thr-9", thread=snap)
+    assert out[-1] == "🔍 reviewer"
+    assert "🤖 GPT-6.2 · high" in out and "📊 124k/1m (12%)" in out and "💰 $1.50" in out
