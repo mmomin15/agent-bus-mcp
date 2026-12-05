@@ -674,6 +674,43 @@ def _configure_codex() -> None:
     print("   config.toml: hooks, agent-bus MCP server and status line provider configured")
 
 
+def cmd_call(args: argparse.Namespace, db: Database) -> int:
+    """Run an MCP tool in-process: identical identity gating and delivery, no MCP server."""
+    from agent_bus.server import MCPServer
+
+    server = MCPServer(db=db)
+    tools = {t["name"]: t for t in server.get_tools_schema() if t["name"] != "statusline"}
+    if args.list or not args.tool:
+        for name, tool in tools.items():
+            schema = tool.get("inputSchema", {})
+            required = set(schema.get("required", []))
+            params = ", ".join(
+                ("%s*" if key in required else "%s") % key for key in schema.get("properties", {})
+            )
+            print("%-18s %s\n%18s (%s)" % (name, tool["description"], "", params or "no args"))
+        return 0
+    if args.tool not in tools:
+        print("unknown tool: %s (see: agent-bus call --list)" % args.tool, file=sys.stderr)
+        return 2
+    try:
+        payload = json.loads(args.json_args) if args.json_args else {}
+    except ValueError as exc:
+        print("invalid --json: %s" % exc, file=sys.stderr)
+        return 2
+    for pair in args.pairs:
+        key, sep, raw = pair.partition("=")
+        if not sep or not key:
+            print("expected key=value, got: %s" % pair, file=sys.stderr)
+            return 2
+        try:
+            payload[key] = json.loads(raw)
+        except ValueError:
+            payload[key] = raw
+    result = server.handle_tool_call(args.tool, payload)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 1 if "error" in result else 0
+
+
 def _cmd_hooks(args: argparse.Namespace, db: Database) -> int:
     if getattr(args, "hooks_command", None) == "install":
         return cmd_hooks_install(args, db)
@@ -830,6 +867,16 @@ def main() -> None:
     sub.add_parser("platform", help="Show platform capabilities")
     sub.add_parser("stats", help="Show bus statistics")
 
+    p_call = sub.add_parser(
+        "call",
+        help="Call a bus tool as this session (same semantics as the MCP tools)",
+        description="agent-bus call bus_send to=reviewer content='hi'   |   agent-bus call --list",
+    )
+    p_call.add_argument("tool", nargs="?", help="tool name, e.g. bus_send, bus_inbox, bus_whoami")
+    p_call.add_argument("pairs", nargs="*", help="key=value arguments (value parsed as JSON, else text)")
+    p_call.add_argument("--json", dest="json_args", default="", help="argument object as JSON")
+    p_call.add_argument("--list", action="store_true", help="list tools and their arguments")
+
     p_listen = sub.add_parser("listen", help="Block until a message arrives")
     p_listen.add_argument("--agent", required=True)
     p_listen.add_argument("--timeout", type=float, default=600.0)
@@ -854,6 +901,7 @@ def main() -> None:
         "platform": lambda: cmd_platform(args, db),
         "stats": lambda: cmd_stats(args, db),
         "listen": lambda: cmd_listen(args, db),
+        "call": lambda: cmd_call(args, db),
     }
     if not args.command:
         parser.print_help()

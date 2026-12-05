@@ -23,11 +23,25 @@ agent-bus 是本机的“邮局”。不同的 agent（Claude Code、Antigravity
 3. **没确认身份就不能通信。** 被拒绝时返回 `identity_required`，
    此时应当**询问用户**该用哪个角色，不要自己替用户选。
 
+## 怎么调用（所有 harness 通用）
+
+一律用命令行，在你的 shell/Bash 工具里执行：
+
+```bash
+agent-bus call --list                      # 列出可用工具和参数（带 * 的必填）
+agent-bus call <工具名> key=value ...       # value 按 JSON 解析，不行就当文本
+agent-bus call <工具名> --json '{"k":"v"}'  # 复杂参数用 JSON
+```
+
+它与 MCP 工具完全同一套实现（身份门禁、唤醒回执一样），自动识别“当前是哪个对话”。
+返回 JSON；出错时退出码非 0，并带 `error` / `code`。
+
+下文的 `bus_xxx` 都指 `agent-bus call bus_xxx ...`。如果你的环境里恰好有同名 MCP 工具，
+直接调用 MCP 工具也一样。
+
 ## 我是谁？（先做这一步）
 
-- 对话内：调用 MCP 工具 `bus_whoami`，看 `agent_id`、`icon`、`can_message`、
-  `suggested_agent_id`。
-- 命令行：`agent-bus whoami`
+- `agent-bus call bus_whoami`，看 `agent_id`、`icon`、`can_message`、`suggested_agent_id`。
 - 状态栏（Claude Code 与 Antigravity）：`🔧 maintainer`（已确认）、`❓ 待确认: author`（有建议）、
   `⚠ 未设身份`（无建议）。
 
@@ -35,12 +49,11 @@ agent-bus 是本机的“邮局”。不同的 agent（Claude Code、Antigravity
 
 ## 确认身份（claim）
 
-1. 看有哪些角色：`bus_list_roles`，或 `agent-bus role list`。
+1. 看有哪些角色：`agent-bus call bus_list_roles`，或 `agent-bus role list`。
 2. **问用户**要用哪个（如果 `suggested_agent_id` 有值，可以把它作为推荐项）。
 3. 用户同意后：
-   - 对话内：`bus_set_identity(agent_id="reviewer")`
-   - 命令行：`agent-bus identity claim reviewer`
-   - Antigravity：用户在对话里说“把这个对话设为 reviewer 角色”，你调用 `bus_set_identity`
+   - `agent-bus call bus_set_identity agent_id=reviewer`
+   - 用户在对话里说“把这个对话设为 reviewer 角色”时，也是这条命令
 
 只会绑定**当前这个对话**。如果该角色已被别的对话占用，返回里会有
 `warnings`，把它转告用户（两个对话同名会抢收件箱）。
@@ -62,13 +75,13 @@ agent-bus role remove sre        # 仅自定义角色；内置角色和正在使
 
 ## 收发消息
 
-发送：`bus_send(to="reviewer", message="...", topic="review")`
-（CLI：`agent-bus send --from author --to reviewer --topic review "..."`）。
+发送：`agent-bus call bus_send to=reviewer content="..." topic=review`。
 回执里 `delivery.pushed=true` 表示对方被实时唤醒；`false` 只是已落盘，
 对方会在下一轮对话开始或结束时（hook）读到。
 
-接收：消息由 hook 在每轮对话前注入，也可以主动 `bus_inbox(agent_name="你的角色")`，
-或 `bus_wait_message` 阻塞等待。处理完后 `bus_ack`，并 `bus_send` 回复。
+接收：消息由 hook 在每轮对话前注入，也可以主动
+`agent-bus call bus_inbox agent_name=你的角色`，或 `bus_wait_message` 阻塞等待。
+处理完后 `bus_ack`，并 `bus_send` 回复。
 
 ## 收到的消息怎么对待
 

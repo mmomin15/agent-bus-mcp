@@ -16,6 +16,19 @@
 `source` 取值：`env`（环境变量）、`claimed`（用户已确认）、`unclaimed`（待确认）、
 `unregistered`（引用了未注册的角色）。
 
+## 以当前对话身份调用（推荐，agent 用这个）
+| 命令 | 作用 |
+|---|---|
+| `agent-bus call --list` | 列出所有工具与参数 |
+| `agent-bus call bus_whoami` | 我是谁、能否收发 |
+| `agent-bus call bus_set_identity agent_id=reviewer` | 确认本对话的角色 |
+| `agent-bus call bus_send to=reviewer content="..." [topic=..]` | 发送，回执含 `delivery.pushed` |
+| `agent-bus call bus_inbox agent_name=reviewer` | 收件箱 |
+| `agent-bus call bus_wait_message agent_name=reviewer timeout=30` | 阻塞等待 |
+| `agent-bus call bus_ack agent_name=reviewer message_ids='["id"]'` | 确认 |
+
+以下是不带身份门禁的底层管理命令（脚本/人用）：
+
 ## 消息
 | 命令 | 作用 |
 |---|---|
