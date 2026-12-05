@@ -1,21 +1,36 @@
 # DeepSeek Harness (DSH) Integration Guide
 
-## Overview
-DeepSeek Harness (DSH) provides specialized harness environments for DeepSeek-Coder models. `agent-bus-mcp` connects DSH to Antigravity and Claude Code.
+## Detection
 
-## Configuration
+The server recognises `DSH_HOME`, `DSH_TUI_PERSONA` or `DSH_PROFILE` and
+registers as `deepseek-coder` with the `dsh` doorbell.
 
-1. Install the doorbell listener:
+## Delivery
+
+1. **Native injection socket** — `~/.dsh-tui/inject/servers.json` lists live
+   servers (`pid`, `socketPath`). The driver picks the most recent live one and
+   sends `prompt.append` followed by `command.execute: prompt.submit`.
+2. **FIFO fallback** — `~/.agent-bus/doorbells/deepseek-coder.fifo`.
+3. **File fallback** — durable inbox.
+
+Receipts report `pushed=true` for the socket/FIFO path and `pushed=false` for
+file-only delivery.
+
+## Usage
+
 ```bash
-dsh-doorbell deepseek-coder &
+agent-bus register deepseek-coder --framework dsh
+agent-bus send --from claude-myproj-82e053ee --to deepseek-coder \
+  --topic code_gen "Implement the order book matching module."
+agent-bus listen --agent deepseek-coder --timeout 600
 ```
 
-2. Send messages to DSH from any agent:
+## Reply
+
 ```bash
-agent-bus send --to deepseek-coder --topic code_gen "Please implement the order book matching module."
+agent-bus send --from deepseek-coder --to claude-myproj-82e053ee \
+  --topic code_gen "Implementation ready in workbench/execution/matcher.py"
 ```
 
-3. DSH replies back:
-```bash
-agent-bus send --to coordinator --from deepseek-coder --topic code_gen "Implementation ready in workbench/execution/matcher.py"
-```
+Use the sender's real agent id. `coordinator` is only a legacy alias and is
+resolved to the newest Claude session at send time.

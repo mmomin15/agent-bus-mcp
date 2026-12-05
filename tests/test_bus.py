@@ -1,386 +1,1091 @@
-"""
-Unit and integration tests for agent-bus-mcp.
+"""Tests for agent-bus v2.
+
+Covers the message state machine, delivery receipts, token auth, trust policy,
+TTL/expiry, idempotency, liveness, alias resolution and driver dispatch.
 """
 
-import sys
-import tempfile
-import time
+from __future__ import annotations
+
 import json
 import socket
+import sys
+import tempfile
 import threading
+import time
 from pathlib import Path
+
 import pytest
 
 src_path = Path(__file__).resolve().parent.parent / "src"
 if str(src_path) not in sys.path:
     sys.path.insert(0, str(src_path))
 
-from agent_bus.db import Database
-from agent_bus.server import MCPServer
-from agent_bus.doorbells.manager import DoorbellManager
-from agent_bus.doorbells.claude import ClaudeDoorbell
+import agent_bus.security as security  # noqa: E402
+from agent_bus.constants import (  # noqa: E402
+    STATUS_ACKED,
+    STATUS_DELIVERED,
+    STATUS_EXPIRED,
+    STATUS_QUEUED,
+    STATUS_READ,
+    TRUST_UNVERIFIED,
+    TRUST_VERIFIED,
+)
+from agent_bus import identity  # noqa: E402
+from agent_bus.db import Database  # noqa: E402
+from agent_bus.doorbells import DoorbellManager  # noqa: E402
+from agent_bus.doorbells.antigravity import AntigravityDoorbell  # noqa: E402
+from agent_bus.doorbells.claude import ClaudeDoorbell  # noqa: E402
+from agent_bus.doorbells.codex import CodexDoorbell  # noqa: E402
+from agent_bus.doorbells.cursor import CursorDoorbell  # noqa: E402
+from agent_bus.doorbells.file_touch import FileTouchDoorbell  # noqa: E402
+from agent_bus.platform_info import capabilities  # noqa: E402
+from agent_bus.server import MCPServer  # noqa: E402
 
 
 @pytest.fixture
 def temp_db():
     with tempfile.TemporaryDirectory() as tmpdir:
-        db_path = Path(tmpdir) / "test_bus.db"
-        yield Database(db_path)
+        yield Database(Path(tmpdir) / "test_bus.db")
 
 
+@pytest.fixture
+def clean_env(tmp_path, monkeypatch):
+    """Detach tests from the real Claude/DSH/Codex environment."""
+    for key in list(__import__("os").environ):
+        if key.startswith(("CLAUDE_", "AGENT_BUS_", "DSH_", "ANTIGRAVITY", "SUPERCONDUCTOR_", "CODEX_")):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(security, "TOKEN_DIR", tmp_path / "tokens")
+    import agent_bus.identity as identity_mod
+
+    monkeypatch.setattr(identity_mod, "GLOBAL_CONFIG", tmp_path / "identity.json")
+    # Keep the developer's real workspace binding out of the test.
+    monkeypatch.chdir(tmp_path)
+    # Most tests exercise transport, not the identity gate.
+    monkeypatch.setenv("AGENT_BUS_IDENTITY_POLICY", "optional")
+    yield
+
+
+# ---------------------------------------------------------------- schema
 def test_db_initialization_and_wal(temp_db):
     with temp_db.get_connection() as conn:
-        row = conn.execute("PRAGMA journal_mode;").fetchone()
-        assert row[0].lower() == "wal"
+        assert conn.execute("PRAGMA journal_mode;").fetchone()[0].lower() == "wal"
+        version = conn.execute(
+            "SELECT value FROM schema_meta WHERE key='schema_version'"
+        ).fetchone()[0]
+    assert version == "4"
 
 
-def test_agent_registration(temp_db):
-    res = temp_db.register_agent(
-        agent_id="claude-test",
-        framework="claude-code",
-        doorbell_type="claude"
+def test_v1_migration(tmp_path):
+    """A v1 database (INTEGER id, no trust columns) upgrades in place."""
+    import sqlite3
+
+    path = tmp_path / "v1.db"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE messages (message_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "conversation_id TEXT, from_agent TEXT, to_agent TEXT, topic TEXT, "
+        "content TEXT, status TEXT, created_at REAL, delivered_at REAL, read_at REAL)"
     )
-    assert res["status"] == "registered"
-    assert res["agent_id"] == "claude-test"
+    conn.execute(
+        "INSERT INTO messages(from_agent,to_agent,topic,content,status,created_at) "
+        "VALUES('a','b','t','hello','delivered',1.0)"
+    )
+    conn.commit()
+    conn.close()
 
-    agent = temp_db.get_agent("claude-test")
-    assert agent is not None
-    assert agent["framework"] == "claude-code"
-    assert agent["status"] == "active"
+    db = Database(path)
+    inbox = db.fetch_inbox("b", unread_only=False, mark_read=False)
+    assert len(inbox) == 1
+    assert inbox[0]["content"] == "hello"
+    assert inbox[0]["trust"] == TRUST_UNVERIFIED
 
 
-def test_send_and_fetch_inbox(temp_db):
+# ---------------------------------------------------------------- identity
+def test_register_and_token_auth(temp_db):
+    result = temp_db.register_agent("alice", "generic", issue_token=True)
+    token = result["token"]
+    assert token.startswith("ab_")
+    assert temp_db.verify_sender("alice", token) is True
+    assert temp_db.verify_sender("alice", "wrong") is False
+
+    # Re-registering without issue_token must not destroy the hash or trust.
+    temp_db.register_agent("alice", "generic", issue_token=False)
+    assert temp_db.verify_sender("alice", token) is True
+    assert temp_db.get_agent("alice")["trust_level"] == TRUST_VERIFIED
+
+
+def test_set_trust_marks_verified(temp_db):
+    temp_db.register_agent("alice", "generic")
+    assert temp_db.get_agent("alice")["trust_level"] == TRUST_UNVERIFIED
+    assert temp_db.set_trust("alice", TRUST_VERIFIED) is True
+    assert temp_db.get_agent("alice")["trust_level"] == TRUST_VERIFIED
+    assert temp_db.set_trust("nobody", TRUST_VERIFIED) is False
+
+
+def test_rotate_token_invalidates_old(temp_db):
+    temp_db.register_agent("alice", "generic", issue_token=True)
+    old = security.load_token("alice")  # may be None; use DB-issued token instead
+    new = temp_db.rotate_token("alice")
+    assert new and new.startswith("ab_")
+    assert temp_db.verify_sender("alice", new) is True
+    if old:
+        assert temp_db.verify_sender("alice", old) is False
+
+
+# ---------------------------------------------------------------- messages
+def test_send_is_queued_until_delivered(temp_db):
     temp_db.register_agent("alice", "generic")
     temp_db.register_agent("bob", "generic")
 
-    send_res = temp_db.send_message(
-        from_agent="alice",
-        to_agent="bob",
-        content="Hello Bob!",
-        topic="greeting"
-    )
-    assert send_res["status"] == "delivered"
-    assert send_res["message_id"] == 1
+    sent = temp_db.send_message("alice", "bob", "Hello Bob!", "greeting")
+    assert sent["status"] == STATUS_QUEUED
+    assert sent["trust"] == TRUST_UNVERIFIED
 
-    # Fetch unread
+    assert temp_db.mark_delivered(sent["message_id"], "file") is True
+    inbox = temp_db.fetch_inbox("bob", unread_only=True, mark_read=False)
+    assert len(inbox) == 1
+    assert inbox[0]["status"] == STATUS_DELIVERED
+    assert inbox[0]["delivery_method"] == "file"
+
+
+def test_read_marks_acked_and_read(temp_db):
+    sent = temp_db.send_message("alice", "bob", "hi")
+    temp_db.mark_delivered(sent["message_id"], "file")
+
     inbox = temp_db.fetch_inbox("bob", unread_only=True, mark_read=True)
     assert len(inbox) == 1
-    assert inbox[0]["content"] == "Hello Bob!"
-    assert inbox[0]["from"] == "alice"
-    assert inbox[0]["status"] == "read"
+    assert inbox[0]["status"] == STATUS_READ
 
-    # Fetch again, should be empty now
-    inbox2 = temp_db.fetch_inbox("bob", unread_only=True)
-    assert len(inbox2) == 0
+    with temp_db.get_connection() as conn:
+        row = conn.execute(
+            "SELECT status, acked_at, read_at FROM messages WHERE message_id=?",
+            (sent["message_id"],),
+        ).fetchone()
+    assert row["status"] == STATUS_READ
+    assert row["acked_at"] is not None
+    assert row["read_at"] is not None
 
-    # Fetch all
-    inbox_all = temp_db.fetch_inbox("bob", unread_only=False)
-    assert len(inbox_all) == 1
+
+def test_explicit_ack(temp_db):
+    sent = temp_db.send_message("alice", "bob", "hi")
+    result = temp_db.ack_message("bob", [sent["message_id"]])
+    assert result["acked"] == 1
+    with temp_db.get_connection() as conn:
+        assert conn.execute(
+            "SELECT status FROM messages WHERE message_id=?", (sent["message_id"],)
+        ).fetchone()[0] == STATUS_ACKED
+
+    # Ack is idempotent and cannot cross recipients.
+    assert temp_db.ack_message("carol", [sent["message_id"]])["acked"] == 0
 
 
-def test_dialogue_history(temp_db):
-    temp_db.send_message("alice", "bob", "Message 1")
-    temp_db.send_message("bob", "alice", "Message 2")
-    temp_db.send_message("alice", "bob", "Message 3")
+def test_ttl_expiry(temp_db):
+    sent = temp_db.send_message("alice", "bob", "short lived", ttl=0.01)
+    time.sleep(0.05)
+    assert temp_db.expire_messages() == 1
+    assert temp_db.fetch_inbox("bob", unread_only=True) == []
+    with temp_db.get_connection() as conn:
+        assert conn.execute(
+            "SELECT status FROM messages WHERE message_id=?", (sent["message_id"],)
+        ).fetchone()[0] == STATUS_EXPIRED
 
+
+def test_idempotent_send(temp_db):
+    first = temp_db.send_message("alice", "bob", "once", idempotency_key="k1")
+    second = temp_db.send_message("alice", "bob", "twice", idempotency_key="k1")
+    assert second["idempotent"] is True
+    assert second["message_id"] == first["message_id"]
+    with temp_db.get_connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 1
+
+
+def test_history_order(temp_db):
+    temp_db.send_message("alice", "bob", "1")
+    temp_db.send_message("bob", "alice", "2")
+    temp_db.send_message("alice", "bob", "3")
     history = temp_db.fetch_history("alice", "bob")
-    assert len(history) == 3
-    assert history[0]["content"] == "Message 1"
-    assert history[1]["content"] == "Message 2"
-    assert history[2]["content"] == "Message 3"
+    assert [m["content"] for m in history] == ["1", "2", "3"]
 
 
-def test_doorbell_manager_and_claude_uds():
-    dm = DoorbellManager()
-    with tempfile.TemporaryDirectory() as tmpdir:
-        sock_path = str(Path(tmpdir) / "test_claude.sock")
-        token = "test-token-123"
+# ---------------------------------------------------------------- liveness
+def test_heartbeat_and_stale(temp_db):
+    temp_db.register_agent("alice", "generic")
+    agents = temp_db.list_agents(ttl=120)
+    assert agents[0]["status"] == "active"
 
-        received_lines = []
-        server_ready = threading.Event()
+    with temp_db.get_connection() as conn:
+        conn.execute("UPDATE agents SET last_seen=? WHERE agent_id='alice'", (time.time() - 1000,))
+    assert temp_db.list_agents(ttl=120)[0]["status"] == "stale"
 
-        def mock_server():
-            server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            server_sock.bind(sock_path)
-            server_sock.listen(1)
-            server_ready.set()
-            conn, _ = server_sock.accept()
-            f = conn.makefile("r")
-            for line in f:
-                received_lines.append(line.strip())
-            conn.close()
-            server_sock.close()
+    assert temp_db.heartbeat("alice") is True
+    assert temp_db.list_agents(ttl=120)[0]["status"] == "active"
 
-        th = threading.Thread(target=mock_server, daemon=True)
-        th.start()
-        server_ready.wait(timeout=2.0)
 
-        agent_info = {
-            "agent_id": "coordinator",
+def test_alias_resolves_to_newest_claude(temp_db):
+    old = time.time() - 500
+    temp_db.register_agent("claude-old", "claude-code", "claude")
+    temp_db.register_agent("claude-new", "claude-code", "claude")
+    with temp_db.get_connection() as conn:
+        conn.execute("UPDATE agents SET last_seen=? WHERE agent_id='claude-old'", (old,))
+        conn.execute("UPDATE agents SET last_seen=? WHERE agent_id='claude-new'", (time.time(),))
+
+    resolved, info = temp_db.resolve_recipient("coordinator")
+    assert resolved == "claude-new"
+    assert info["agent_id"] == "claude-new"
+
+
+# ---------------------------------------------------------------- doorbells
+def test_driver_dispatch():
+    manager = DoorbellManager()
+    assert isinstance(manager.driver_for({"framework": "claude-code"}), ClaudeDoorbell)
+    assert isinstance(manager.driver_for({"framework": "antigravity"}), AntigravityDoorbell)
+    assert isinstance(manager.driver_for({"framework": "codex"}), CodexDoorbell)
+    assert isinstance(manager.driver_for({"framework": "cursor"}), CursorDoorbell)
+    assert isinstance(manager.driver_for({"framework": "generic"}), FileTouchDoorbell)
+
+
+def test_generic_agent_named_claude_does_not_use_claude_driver():
+    """Regression: 'hooktest-claude' is a generic agent, not a Claude session."""
+    manager = DoorbellManager()
+    driver = manager.driver_for(
+        {"agent_id": "hooktest-claude", "framework": "generic", "doorbell_type": "file"}
+    )
+    assert isinstance(driver, FileTouchDoorbell)
+
+
+def test_file_doorbell_reports_durable_not_pushed(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    doorbell = FileTouchDoorbell()
+    result = doorbell.ring(
+        {"agent_id": "bob", "from_agent": "alice", "topic": "t", "message_id": "m1"},
+        "hello",
+    )
+    assert result.ok is True
+    assert result.pushed is False
+    assert result.method == "file"
+    inbox = Path(tmp_path) / ".agent-bus" / "inbox" / "bob.msg"
+    assert "BEGIN AGENT-BUS PEER MESSAGE" in inbox.read_text(encoding="utf-8")
+
+
+def test_claude_uds_delivery_and_fence(tmp_path):
+    sock_path = str(tmp_path / "claude.sock")
+    token = "tok-test"
+    received = []
+    ready = threading.Event()
+
+    def server():
+        server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server_sock.bind(sock_path)
+        server_sock.listen(1)
+        ready.set()
+        conn, _ = server_sock.accept()
+        with conn.makefile("r") as fh:
+            for line in fh:
+                received.append(line.strip())
+        conn.close()
+        server_sock.close()
+
+    thread = threading.Thread(target=server, daemon=True)
+    thread.start()
+    ready.wait(timeout=2.0)
+
+    doorbell = ClaudeDoorbell()
+    result = doorbell.ring(
+        {
+            "agent_id": "claude-a",
             "framework": "claude-code",
             "doorbell_type": "claude",
             "doorbell_target": json.dumps({"socket": sock_path, "token": token}),
-            "from_agent": "antigravity-lead",
-            "topic": "task"
-        }
+            "from_agent": "codex-b",
+            "topic": "task",
+            "message_id": "m1",
+            "trust": TRUST_UNVERIFIED,
+            "sender_verified": False,
+        },
+        "Please inspect PR #12",
+    )
+    thread.join(timeout=2.0)
 
-        ok = dm.ring(agent_info, "Task for coordinator!")
-        assert ok is True
-        th.join(timeout=2.0)
-
-        assert len(received_lines) == 2
-        auth_msg = json.loads(received_lines[0])
-        assert auth_msg["type"] == "auth"
-        assert auth_msg["token"] == token
-
-        user_msg = json.loads(received_lines[1])
-        assert user_msg["type"] == "user"
-        assert "Task for coordinator!" in user_msg["message"]["content"]
+    assert result.ok is True
+    assert result.pushed is True
+    assert result.method == "uds"
+    assert json.loads(received[0]) == {"type": "auth", "token": token}
+    frame = json.loads(received[1])
+    assert frame["type"] == "user"
+    assert "BEGIN AGENT-BUS PEER MESSAGE" in frame["message"]["content"]
+    assert "Please inspect PR #12" in frame["message"]["content"]
 
 
-def test_mcp_server_protocol(temp_db):
+def test_claude_without_socket_falls_back_to_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    result = ClaudeDoorbell().ring(
+        {"agent_id": "claude-a", "doorbell_target": json.dumps({"socket": str(tmp_path / "nope.sock")})},
+        "hi",
+    )
+    assert result.ok is True
+    assert result.pushed is False
+    assert result.method == "file"
+
+
+# ---------------------------------------------------------------- MCP server
+def test_mcp_protocol_and_tool_catalog(temp_db, clean_env):
     server = MCPServer(db=temp_db)
 
-    # 1. initialize
-    init_resp = server.handle_request({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {}
-    })
-    assert init_resp["result"]["serverInfo"]["name"] == "agent-bus"
+    init = server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+    assert init["result"]["serverInfo"]["name"] == "agent-bus"
+    assert init["result"]["serverInfo"]["version"] == "2.0.0"
 
-    # 2. tools/list
-    tools_resp = server.handle_request({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/list",
-        "params": {}
-    })
-    tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
-    assert "bus_send" in tool_names
-    assert "bus_inbox" in tool_names
-    assert "bus_wait_message" in tool_names
-    assert "bus_history" in tool_names
-    assert "bus_register" in tool_names
-    assert "bus_list_agents" in tool_names
+    tools = server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+    names = {tool["name"] for tool in tools["result"]["tools"]}
+    assert {
+        "bus_send",
+        "bus_inbox",
+        "bus_wait_message",
+        "bus_ack",
+        "bus_history",
+        "bus_list_agents",
+        "bus_register",
+        "bus_set_identity",
+        "bus_heartbeat",
+        "bus_whoami",
+        "bus_stats",
+    } <= names
 
-    # 3. tools/call bus_send
-    call_resp = server.handle_request({
+
+def test_bus_send_returns_delivery_receipt(temp_db, clean_env, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    temp_db.register_agent("bob", "generic")
+    server = MCPServer(db=temp_db)
+
+    response = server.handle_request({
         "jsonrpc": "2.0",
         "id": 3,
         "method": "tools/call",
         "params": {
             "name": "bus_send",
-            "arguments": {
-                "from_agent": "system",
-                "to": "antigravity-lead",
-                "content": "Automated MCP test"
-            }
-        }
+            "arguments": {"to": "bob", "message": "hello bob", "topic": "greet"},
+        },
     })
-    assert call_resp["result"]["isError"] is False
+    result = json.loads(response["result"]["content"][0]["text"])
+    assert result["status"] == STATUS_DELIVERED
+    assert result["delivery"]["ok"] is True
+    assert result["delivery"]["method"] == "file"
+    assert result["delivery"]["pushed"] is False
+
+    inbox = temp_db.fetch_inbox("bob", unread_only=True)
+    assert len(inbox) == 1
+    assert inbox[0]["content"] == "hello bob"
 
 
-def test_bus_wait_message(temp_db):
+def test_unverified_sender_rejected_under_verified_only(temp_db, clean_env, monkeypatch):
+    monkeypatch.setenv("AGENT_BUS_TRUST_POLICY", "verified_only")
+    temp_db.register_agent("bob", "generic")
+    server = MCPServer(db=temp_db)
+
+    response = server.handle_request({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "bus_send",
+            "arguments": {"to": "bob", "from_agent": "mallory", "message": "trust me"},
+        },
+    })
+    result = json.loads(response["result"]["content"][0]["text"])
+    assert response["result"]["isError"] is True
+    assert result["code"] == "unverified_sender"
+    assert temp_db.fetch_inbox("bob", unread_only=True) == []
+
+
+def test_message_size_limit(temp_db, clean_env, monkeypatch):
+    monkeypatch.setenv("AGENT_BUS_MAX_CONTENT_BYTES", "10")
+    temp_db.register_agent("bob", "generic")
+    server = MCPServer(db=temp_db)
+
+    response = server.handle_request({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "name": "bus_send",
+            "arguments": {"to": "bob", "message": "x" * 50},
+        },
+    })
+    result = json.loads(response["result"]["content"][0]["text"])
+    assert result["code"] == "message_too_large"
+
+
+def test_bus_wait_message(temp_db, clean_env):
     server = MCPServer(db=temp_db)
 
     def sender():
         time.sleep(0.3)
         temp_db.send_message("lead", "worker", "Delayed message", "ping")
 
-    th = threading.Thread(target=sender, daemon=True)
-    th.start()
-
-    call_resp = server.handle_request({
+    threading.Thread(target=sender, daemon=True).start()
+    response = server.handle_request({
         "jsonrpc": "2.0",
-        "id": 4,
+        "id": 6,
         "method": "tools/call",
         "params": {
             "name": "bus_wait_message",
-            "arguments": {
-                "agent_name": "worker",
-                "timeout": 2
-            }
-        }
+            "arguments": {"agent_name": "worker", "timeout": 2},
+        },
     })
-    assert call_resp["result"]["isError"] is False
-    content_text = call_resp["result"]["content"][0]["text"]
-    res_obj = json.loads(content_text)
-    assert res_obj["status"] == "received"
-    assert len(res_obj["messages"]) == 1
-    assert res_obj["messages"][0]["content"] == "Delayed message"
+    result = json.loads(response["result"]["content"][0]["text"])
+    assert result["status"] == "received"
+    assert result["messages"][0]["content"] == "Delayed message"
 
 
-def test_dsh_auto_registration_and_defaults(temp_db, monkeypatch):
+def test_dsh_auto_registration(temp_db, clean_env, monkeypatch):
     monkeypatch.setenv("AGENT_BUS_AGENT_ID", "deepseek-coder")
     monkeypatch.setenv("AGENT_BUS_FRAMEWORK", "dsh")
     server = MCPServer(db=temp_db)
     assert server.current_agent_id == "deepseek-coder"
     agent = temp_db.get_agent("deepseek-coder")
-    assert agent is not None
     assert agent["framework"] == "dsh"
     assert agent["doorbell_type"] == "dsh"
 
-    # Default from_agent in bus_send
-    call_resp = server.handle_request({
-        "jsonrpc": "2.0",
-        "id": 10,
-        "method": "tools/call",
-        "params": {
-            "name": "bus_send",
-            "arguments": {
-                "to": "antigravity-lead",
-                "content": "Message from DSH"
-            }
-        }
-    })
-    assert call_resp["result"]["isError"] is False
-    inbox = temp_db.fetch_inbox("antigravity-lead", unread_only=True)
-    assert len(inbox) == 1
-    assert inbox[0]["from"] == "deepseek-coder"
-    assert inbox[0]["content"] == "Message from DSH"
 
+def test_claude_session_identity_is_unique(temp_db, clean_env, monkeypatch, tmp_path):
+    sock = tmp_path / "session.sock"
+    sock.write_text("")
+    monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", str(sock))
+    monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", "tok")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "69846469-d8ea-4a63-a4a5-ac02d445e73c")
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path / "demo-project"))
 
-def test_bus_send_message_param(temp_db):
-    server = MCPServer(db=temp_db)
-    # Using 'message' instead of 'content'
-    call_resp = server.handle_request({
-        "jsonrpc": "2.0",
-        "id": 11,
-        "method": "tools/call",
-        "params": {
-            "name": "bus_send",
-            "arguments": {
-                "to": "deepseek-coder",
-                "message": "Simple message with 1 tool call"
-            }
-        }
-    })
-    assert call_resp["result"]["isError"] is False
-    inbox = temp_db.fetch_inbox("deepseek-coder", unread_only=True)
-    assert len(inbox) == 1
-    assert inbox[0]["content"] == "Simple message with 1 tool call"
-
-
-def test_bus_send_content_and_message_prefers_longer(temp_db):
-    server = MCPServer(db=temp_db)
-    # Both content (long) and message (short title) provided
-    call_resp = server.handle_request({
-        "jsonrpc": "2.0",
-        "id": 12,
-        "method": "tools/call",
-        "params": {
-            "name": "bus_send",
-            "arguments": {
-                "to": "deepseek-coder",
-                "message": "Short title",
-                "content": "This is the long detailed body content with specs."
-            }
-        }
-    })
-    assert call_resp["result"]["isError"] is False
-    inbox = temp_db.fetch_inbox("deepseek-coder", unread_only=True)
-    assert len(inbox) == 1
-    assert inbox[0]["content"] == "This is the long detailed body content with specs."
-
-
-# --- Claude Code per-session identity -------------------------------------
-# Regression: every Claude Code session used to auto-register under the single
-# hard-coded id "coordinator". Because agents.agent_id is a PRIMARY KEY, each
-# new session overwrote the previous one's doorbell, so concurrent sessions
-# were impossible to tell apart and shared one inbox.
-
-
-@pytest.fixture
-def claude_env(tmp_path, monkeypatch):
-    """Simulate a Claude Code session: socket path + session identity.
-
-    A plain file is enough: _auto_register only checks os.path.exists() on the
-    socket path. Real UDS delivery is covered by test_doorbell_manager_and_claude_uds.
-    """
-    sock_path = str(tmp_path / "session.sock")
-    Path(sock_path).write_text("")
-
-    monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", sock_path)
-    monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", "tok-abc")
-    monkeypatch.setenv(
-        "CLAUDE_CODE_SESSION_ID", "69846469-d8ea-4a63-a4a5-ac02d445e73c"
-    )
-    monkeypatch.setenv(
-        "CLAUDE_PROJECT_DIR", "/Volumes/HY2TB/projects/lighter-live-trader"
-    )
-    monkeypatch.delenv("AGENT_BUS_AGENT_ID", raising=False)
-    monkeypatch.delenv("AGENT_BUS_FRAMEWORK", raising=False)
-
-    return sock_path
-
-
-def test_claude_session_registers_under_unique_agent_id(temp_db, claude_env):
-    server = MCPServer(db=temp_db)
-
-    assert server.current_agent_id == "claude-lighter-live-69846469"
-
-    agent = temp_db.get_agent("claude-lighter-live-69846469")
-    assert agent is not None
-    assert agent["framework"] == "claude-code"
-    # The native UDS doorbell must survive: a "file" doorbell would resolve to
-    # the *sender's* socket and misdeliver the wakeup.
-    assert agent["doorbell_type"] == "claude"
-    target = json.loads(agent["doorbell_target"])
-    assert target["socket"] == claude_env
-    assert target["token"] == "tok-abc"
-
-
-def test_two_claude_sessions_do_not_collide(temp_db, claude_env, monkeypatch):
     first = MCPServer(db=temp_db).current_agent_id
+    assert first.startswith("claude-")
 
-    monkeypatch.setenv(
-        "CLAUDE_CODE_SESSION_ID", "a1b2c3d4-0000-0000-0000-000000000000"
-    )
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "a1b2c3d4-0000-0000-0000-000000000000")
     second = MCPServer(db=temp_db).current_agent_id
-
     assert first != second
     assert temp_db.get_agent(first) is not None
     assert temp_db.get_agent(second) is not None
 
 
-def test_claude_keeps_legacy_coordinator_alias(temp_db, claude_env):
-    """Older peers still address Claude sessions as "coordinator"."""
-    server = MCPServer(db=temp_db)
+# ---------------------------------------------------------------- identity
+def test_identity_env_override(monkeypatch, tmp_path):
+    import agent_bus.identity as identity
 
-    legacy = temp_db.get_agent("coordinator")
-    assert legacy is not None
-    assert legacy["doorbell_target"] == temp_db.get_agent(
-        server.current_agent_id
-    )["doorbell_target"]
-
-
-def test_explicit_override_keeps_claude_doorbell(temp_db, claude_env, monkeypatch):
-    """Regression: the AGENT_BUS_AGENT_ID override used to downgrade a Claude
-    session to a passive .bell file, so its doorbell resolved to the sender."""
-    monkeypatch.setenv("AGENT_BUS_AGENT_ID", "claude-lighter-69846469")
-    monkeypatch.setenv("AGENT_BUS_FRAMEWORK", "claude-code")
-
-    server = MCPServer(db=temp_db)
-    assert server.current_agent_id == "claude-lighter-69846469"
-
-    agent = temp_db.get_agent("claude-lighter-69846469")
-    assert agent["doorbell_type"] == "claude"
-    assert json.loads(agent["doorbell_target"])["socket"] == claude_env
+    monkeypatch.setattr(identity, "GLOBAL_CONFIG", tmp_path / "identity.json")
+    monkeypatch.setenv("AGENT_BUS_AGENT_ID", "reviewer")
+    ident = identity.resolve("claude-code", "session-1", str(tmp_path))
+    assert ident.agent_id == "reviewer"
+    assert ident.ephemeral is False
+    assert ident.source == "env"
 
 
-def test_explicit_override_non_claude_framework_unchanged(
-    temp_db, claude_env, monkeypatch
+def test_identity_workspace_file(monkeypatch, tmp_path):
+    import agent_bus.identity as identity
+
+    monkeypatch.setattr(identity, "GLOBAL_CONFIG", tmp_path / "identity.json")
+    monkeypatch.delenv("AGENT_BUS_AGENT_ID", raising=False)
+    (tmp_path / ".agent-bus").mkdir()
+    (tmp_path / ".agent-bus" / "identity").write_text('{"agent_id": "author"}')
+    ident = identity.resolve("claude-code", "session-1", str(tmp_path))
+    assert ident.agent_id == "author"
+    assert ident.source == "workspace"
+
+
+def test_identity_ephemeral_fallback(monkeypatch, tmp_path):
+    import agent_bus.identity as identity
+
+    monkeypatch.setattr(identity, "GLOBAL_CONFIG", tmp_path / "identity.json")
+    monkeypatch.delenv("AGENT_BUS_AGENT_ID", raising=False)
+    ident = identity.resolve("claude-code", "abc12345-xxxx", str(tmp_path))
+    assert ident.agent_id.startswith("claude-")
+    assert ident.ephemeral is True
+
+
+def test_stable_identity_survives_session_change(temp_db):
+    temp_db.register_agent("reviewer", "claude-code", role="reviewer")
+    temp_db.register_session("sess-a", "reviewer", "claude-code", "file", "/tmp/a.bell")
+    time.sleep(0.01)
+    temp_db.register_session("sess-b", "reviewer", "claude-code", "file", "/tmp/b.bell")
+
+    assert temp_db.resolve_endpoint("reviewer")["session_id"] == "sess-b"
+
+    temp_db.send_message("author", "reviewer", "please review")
+    inbox = temp_db.fetch_inbox("reviewer", unread_only=True, mark_read=False)
+    assert len(inbox) == 1
+    assert inbox[0]["content"] == "please review"
+
+
+def test_session_id_address_resolves_to_identity(temp_db):
+    temp_db.register_agent("reviewer", "claude-code", role="reviewer")
+    temp_db.register_session("sess-a", "reviewer", "claude-code", "file", "/tmp/a.bell")
+    resolved, info = temp_db.resolve_recipient("sess-a")
+    assert resolved == "reviewer"
+    assert info["agent_id"] == "reviewer"
+
+
+def test_role_is_persisted(temp_db):
+    temp_db.register_agent(
+        "reviewer", "claude-code", display_name="Reviewer", role="reviewer"
+    )
+    agent = temp_db.get_agent("reviewer")
+    assert agent["role"] == "reviewer"
+    assert agent["display_name"] == "Reviewer"
+
+
+def test_server_binds_stable_identity_to_session(
+    temp_db, clean_env, monkeypatch, tmp_path
 ):
-    """A DSH session with a Claude socket in the environment keeps its own bell."""
-    monkeypatch.setenv("AGENT_BUS_AGENT_ID", "deepseek-coder")
-    monkeypatch.setenv("AGENT_BUS_FRAMEWORK", "dsh")
+    sock = tmp_path / "session.sock"
+    sock.write_text("")
+    monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", str(sock))
+    monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", "tok")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "sess-1234")
+    monkeypatch.setenv("AGENT_BUS_AGENT_ID", "reviewer")
 
-    MCPServer(db=temp_db)
+    server = MCPServer(db=temp_db)
+    assert server.current_agent_id == "reviewer"
+    assert server.current_session_id == "sess-1234"
+    assert temp_db.resolve_endpoint("reviewer")["session_id"] == "sess-1234"
 
-    agent = temp_db.get_agent("deepseek-coder")
-    assert agent["framework"] == "dsh"
-    assert agent["doorbell_type"] == "dsh"
-    assert agent["doorbell_target"].endswith("deepseek-coder.bell")
 
+# ---------------------------------------------------------------- hook adapter
+def _load_hook_module():
+    import importlib.util
+
+    path = Path(__file__).resolve().parent.parent / "scripts" / "agent-bus-hook.py"
+    spec = importlib.util.spec_from_file_location("agent_bus_hook", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_hook_detects_antigravity_payload_over_claude_env(monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "should-not-win")
+    hook = _load_hook_module()
+    assert (
+        hook.detect_harness({"hookEventName": "PreInvocation", "conversationId": "c"}, "PreInvocation")
+        == "antigravity"
+    )
+    assert hook.detect_harness({"hook_event_name": "Stop"}, "Stop") == "claude"
+
+
+def test_hook_prefers_payload_session_id(monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "env-session")
+    hook = _load_hook_module()
+    assert (
+        hook.session_id_for("claude", {"session_id": "payload-session"})
+        == "payload-session"
+    )
+    assert hook.session_id_for("claude", {}) == "env-session"
+
+
+def test_antigravity_stop_respects_continuation_active(capsys):
+    hook = _load_hook_module()
+    hook.emit_antigravity("Stop", "msg", True, {"continuationActive": True})
+    assert capsys.readouterr().out.strip() == "{}"
+
+    hook.emit_antigravity("Stop", "msg", True, {"continuationActive": False})
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["decision"] == "continue"
+
+
+def test_claude_stop_respects_stop_hook_active(capsys):
+    hook = _load_hook_module()
+    hook.emit_claude("Stop", "msg", True, {"stop_hook_active": True})
+    assert capsys.readouterr().out.strip() == "{}"
+
+    hook.emit_claude("Stop", "msg", True, {"stop_hook_active": False})
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["decision"] == "block"
+
+
+def test_hooks_install_merges_claude_without_clobber(temp_db, monkeypatch, tmp_path):
+    import argparse
+
+    from agent_bus.cli import cmd_hooks_install
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    settings = tmp_path / ".claude" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(
+        json.dumps(
+            {
+                "model": "opus",
+                "hooks": {
+                    "Stop": [{"hooks": [{"type": "command", "command": "echo existing"}]}]
+                },
+            }
+        )
+    )
+    args = argparse.Namespace(harness="claude")
+    cmd_hooks_install(args, temp_db)
+    cmd_hooks_install(args, temp_db)  # must be idempotent
+
+    data = json.loads(settings.read_text())
+    assert data["model"] == "opus"
+    commands = [h["command"] for g in data["hooks"]["Stop"] for h in g["hooks"]]
+    assert "echo existing" in commands
+    assert sum("agent-bus-hook.py" in c for c in commands) == 1
+
+
+def test_hooks_install_antigravity_preserves_named_hooks(temp_db, monkeypatch, tmp_path):
+    import argparse
+
+    from agent_bus.cli import cmd_hooks_install
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    hooks_path = tmp_path / ".gemini" / "config" / "hooks.json"
+    hooks_path.parent.mkdir(parents=True)
+    hooks_path.write_text(json.dumps({"windows-toast-notify": {"enabled": True}}))
+
+    cmd_hooks_install(argparse.Namespace(harness="antigravity"), temp_db)
+    data = json.loads(hooks_path.read_text())
+    assert data["windows-toast-notify"]["enabled"] is True
+    assert data["agent-bus"]["PreInvocation"][0]["command"].endswith("agent-bus-hook.py")
+
+
+# ---------------------------------------------------------------- identity gate
+def test_identity_required_blocks_ephemeral_send(
+    temp_db, clean_env, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("AGENT_BUS_IDENTITY_POLICY", "required")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    temp_db.register_agent("bob", "generic")
+    server = MCPServer(db=temp_db)
+    assert server.current_identity.ephemeral is True
+
+    response = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "bus_send",
+                "arguments": {"to": "bob", "message": "hi"},
+            },
+        }
+    )
+    result = json.loads(response["result"]["content"][0]["text"])
+    assert result["code"] == "identity_required"
+    assert temp_db.fetch_inbox("bob", unread_only=True) == []
+
+
+def test_identity_required_blocks_inbox(temp_db, clean_env, monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENT_BUS_IDENTITY_POLICY", "required")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    server = MCPServer(db=temp_db)
+    response = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {"name": "bus_inbox", "arguments": {}},
+        }
+    )
+    result = json.loads(response["result"]["content"][0]["text"])
+    assert result["code"] == "identity_required"
+
+
+def test_bus_set_identity_unblocks_messaging(
+    temp_db, clean_env, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("AGENT_BUS_IDENTITY_POLICY", "required")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    temp_db.register_agent("bob", "generic")
+    server = MCPServer(db=temp_db)
+
+    response = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "bus_set_identity",
+                "arguments": {
+                    "agent_id": "reviewer",
+                    "role": "reviewer",
+                    "scope": "session",
+                },
+            },
+        }
+    )
+    result = json.loads(response["result"]["content"][0]["text"])
+    assert result["agent_id"] == "reviewer"
+    assert result["stable"] is True
+    assert result["can_message"] is True
+
+    sent = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "bus_send",
+                "arguments": {"to": "bob", "message": "now allowed"},
+            },
+        }
+    )
+    payload = json.loads(sent["result"]["content"][0]["text"])
+    assert payload["status"] == STATUS_DELIVERED
+    assert temp_db.fetch_inbox("bob", unread_only=True)[0]["content"] == "now allowed"
+
+
+def test_optional_policy_allows_ephemeral_send(
+    temp_db, clean_env, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    temp_db.register_agent("bob", "generic")
+    server = MCPServer(db=temp_db)
+    assert server.current_identity.ephemeral is True
+    sent = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "bus_send",
+                "arguments": {"to": "bob", "message": "ok"},
+            },
+        }
+    )
+    payload = json.loads(sent["result"]["content"][0]["text"])
+    assert payload["status"] == STATUS_DELIVERED
+
+
+def test_hook_warns_when_identity_is_ephemeral(tmp_path, monkeypatch, capsys):
+    import io
+
+    import agent_bus.db as db_mod
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv(
+        "AGENT_BUS_LIB", str(Path(__file__).resolve().parent.parent / "src")
+    )
+    monkeypatch.delenv("AGENT_BUS_AGENT_ID", raising=False)
+    monkeypatch.setattr(db_mod, "DEFAULT_DB_PATH", tmp_path / "bus.db")
+    monkeypatch.setattr(security, "TOKEN_DIR", tmp_path / "tokens")
+    import agent_bus.identity as identity_mod
+
+    monkeypatch.setattr(identity_mod, "GLOBAL_CONFIG", tmp_path / "identity.json")
+
+    hook = _load_hook_module()
+    payload = {
+        "hook_event_name": "SessionStart",
+        "session_id": "sess-x",
+        "cwd": str(tmp_path),
+    }
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    hook.main()
+
+    output = json.loads(capsys.readouterr().out)
+    assert "确认前跨 agent 通信会被拒绝" in output["hookSpecificOutput"]["additionalContext"]
+
+
+# ---------------------------------------------------------------- claims
+def test_new_session_is_unclaimed_despite_workspace_binding(
+    temp_db, clean_env, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("AGENT_BUS_IDENTITY_POLICY", "required")
+    ws = tmp_path / "proj"
+    (ws / ".agent-bus").mkdir(parents=True)
+    (ws / ".agent-bus" / "identity").write_text('{"agent_id": "author"}')
+    monkeypatch.chdir(ws)
+
+    server = MCPServer(db=temp_db)
+    assert server.current_identity.ephemeral is True
+    assert server.current_identity.source == "unclaimed"
+    assert server.current_suggestion == "author"
+    assert (
+        server._tool_bus_send({"to": "bob", "message": "hi"})["code"]
+        == "identity_required"
+    )
+
+
+def test_claim_applies_to_one_session_only(
+    temp_db, clean_env, monkeypatch, tmp_path
+):
+    ws = tmp_path / "proj"
+    ws.mkdir()
+    temp_db.set_claim("sess-a", "author")
+
+    assert temp_db.get_claim("sess-a") == "author"
+    assert temp_db.get_claim("sess-b") is None
+
+    ident_a = identity.resolve_claimed(
+        "claude-code", "sess-a", str(ws), temp_db.get_claim("sess-a")
+    )
+    ident_b = identity.resolve_claimed(
+        "claude-code", "sess-b", str(ws), temp_db.get_claim("sess-b")
+    )
+    assert ident_a.agent_id == "author" and ident_a.stable
+    assert ident_b.ephemeral and ident_b.source == "unclaimed"
+
+
+def test_set_identity_warns_when_role_already_claimed(
+    temp_db, clean_env, monkeypatch
+):
+    temp_db.set_claim("other-session", "author")
+    server = MCPServer(db=temp_db)
+    result = server._tool_bus_set_identity(
+        {"agent_id": "author", "role": "author", "scope": "session"}
+    )
+    assert result["agent_id"] == "author"
+    assert any("other-session" in w for w in result.get("warnings", []))
+
+
+def test_icon_presets_and_override(monkeypatch, tmp_path):
+    import agent_bus.identity as identity_mod
+
+    monkeypatch.setattr(identity_mod, "GLOBAL_CONFIG", tmp_path / "identity.json")
+    assert identity.icon_for("reviewer") == identity.ICON_PRESETS["reviewer"]
+    assert identity.icon_for("alice", "tester") == identity.ICON_PRESETS["tester"]
+    assert identity.icon_for("unknown-x") == identity.DEFAULT_ICON
+    assert identity.icon_for("reviewer", explicit="🐙") == "🐙"
+
+    identity.set_identity("alice", role="coder", icon="🐙")
+    ident = identity.resolve_claimed("claude-code", "s1", str(tmp_path), "alice")
+    assert ident.icon == "🐙"
+    assert ident.as_dict()["icon"] == "🐙"
+
+
+def test_builtin_roles_are_seeded(temp_db):
+    ids = {r["role_id"] for r in temp_db.list_roles()}
+    assert {"author", "reviewer", "tester", "maintainer"} <= ids
+    assert temp_db.get_role("reviewer")["builtin"] == 1
+
+
+def test_add_role_requires_valid_icon_and_id(temp_db):
+    role = temp_db.add_role("sre", "🚨", description="值班")
+    assert role["icon"] == "🚨" and role["builtin"] == 0
+    for bad_icon in ("", "x", "AB", "has space"):
+        with pytest.raises(ValueError):
+            temp_db.add_role("role-x", bad_icon)
+    with pytest.raises(ValueError):
+        temp_db.add_role("Bad Id", "🚨")
+    with pytest.raises(ValueError):
+        temp_db.add_role("sre", "🚨")  # duplicate
+
+
+def test_remove_role_protects_builtin_and_in_use(temp_db):
+    with pytest.raises(ValueError):
+        temp_db.remove_role("reviewer")
+    temp_db.add_role("sre", "🚨")
+    temp_db.set_claim("s1", "sre")
+    with pytest.raises(ValueError):
+        temp_db.remove_role("sre")
+    temp_db.clear_claim("s1")
+    temp_db.remove_role("sre")
+    assert temp_db.get_role("sre") is None
+
+
+def test_bus_set_identity_rejects_unregistered_role(temp_db, clean_env, monkeypatch):
+    server = MCPServer(db=temp_db)
+    result = server._tool_bus_set_identity({"agent_id": "wizard", "scope": "session"})
+    assert result["code"] == "role_not_registered"
+    assert any(r["role_id"] == "reviewer" for r in result["available_roles"])
+    assert temp_db.get_claim(server.current_session_id) is None
+
+
+def test_custom_role_can_be_claimed_after_registration(temp_db, clean_env):
+    temp_db.add_role("sre", "🚨")
+    server = MCPServer(db=temp_db)
+    result = server._tool_bus_set_identity({"agent_id": "sre", "scope": "session"})
+    assert result["agent_id"] == "sre"
+    assert result["icon"] == "🚨"
+
+
+def test_list_roles_tool(temp_db, clean_env):
+    server = MCPServer(db=temp_db)
+    result = server._tool_bus_list_roles({})
+    assert result["count"] >= 4
+    assert all("icon" in r for r in result["roles"])
+
+
+def test_required_policy_rejects_unregistered_env_role(
+    temp_db, clean_env, monkeypatch
+):
+    monkeypatch.setenv("AGENT_BUS_IDENTITY_POLICY", "required")
+    monkeypatch.setenv("AGENT_BUS_AGENT_ID", "wizard")
+    server = MCPServer(db=temp_db)
+    assert server.current_identity.ephemeral is True
+    assert server.current_identity.source == "unregistered"
+    err = server._tool_bus_send({"to": "bob", "message": "hi"})
+    assert err["code"] == "identity_required"
+    assert err["unregistered_role"] == "wizard"
+
+
+def test_clear_claim(temp_db):
+    temp_db.set_claim("sess-a", "author")
+    assert temp_db.clear_claim("sess-a") is True
+    assert temp_db.get_claim("sess-a") is None
+
+
+def test_migration_claims_existing_sessions_only(tmp_path):
+    path = tmp_path / "v2.db"
+    db = Database(path)
+    with db.get_connection() as conn:
+        conn.execute("DROP TABLE claims")
+        conn.execute(
+            "INSERT INTO agents(agent_id, framework, ephemeral) "
+            "VALUES('author','claude-code',0)"
+        )
+        conn.execute(
+            "INSERT INTO agents(agent_id, framework, ephemeral) "
+            "VALUES('tmp-x','generic',1)"
+        )
+        conn.execute(
+            "INSERT INTO sessions(session_id, agent_id, harness, started_at, last_seen) "
+            "VALUES('old-stable','author','claude-code',1,1)"
+        )
+        conn.execute(
+            "INSERT INTO sessions(session_id, agent_id, harness, started_at, last_seen) "
+            "VALUES('old-temp','tmp-x','generic',1,1)"
+        )
+        conn.execute("UPDATE schema_meta SET value='2' WHERE key='schema_version'")
+
+    reopened = Database(path)
+    assert reopened.get_claim("old-stable") == "author"
+    assert reopened.get_claim("old-temp") is None
+
+
+# ---------------------------------------------------------------- status line
+def _run_statusline(tmp_path, workspace, session_id="sess-1"):
+    import os
+    import subprocess
+
+    script = Path(__file__).resolve().parent.parent / "scripts" / "agent-bus-statusline.py"
+    env = dict(os.environ)
+    env["HOME"] = str(tmp_path)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent / "src")
+    env.pop("AGENT_BUS_AGENT_ID", None)
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        input=json.dumps(
+            {
+                "session_id": session_id,
+                "workspace": {"current_dir": str(workspace)},
+            }
+        ),
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=10,
+    )
+    return result.stdout
+
+
+def test_statusline_shows_claimed_identity(tmp_path):
+    ws = tmp_path / "proj"
+    ws.mkdir()
+    (tmp_path / ".agent-bus").mkdir()
+    db = Database(tmp_path / ".agent-bus" / "bus.db")
+    db.set_claim("sess-1", "reviewer")
+
+    out = _run_statusline(tmp_path, ws, "sess-1")
+    assert "reviewer" in out
+    assert "待确认" not in out
+    assert "未设身份" not in out
+
+
+def test_statusline_suggests_when_unclaimed(tmp_path):
+    ws = tmp_path / "proj"
+    (ws / ".agent-bus").mkdir(parents=True)
+    (ws / ".agent-bus" / "identity").write_text('{"agent_id": "reviewer"}')
+
+    out = _run_statusline(tmp_path, ws, "sess-1")
+    assert "待确认" in out
+    assert "reviewer" in out
+
+
+def test_statusline_warns_when_ephemeral(tmp_path):
+    ws = tmp_path / "proj"
+    ws.mkdir()
+    out = _run_statusline(tmp_path, ws, "sess-1")
+    assert "未设身份" in out
+
+
+def test_platform_capabilities():
+    caps = capabilities()
+    for key in ("platform", "af_unix", "fifo", "runtime_dir", "socket_search_dirs"):
+        assert key in caps
+    assert isinstance(caps["notes"], list)
+
+
+def test_procmap_roundtrip(tmp_path, monkeypatch):
+    import os
+
+    from agent_bus import procmap
+
+    monkeypatch.setattr(procmap, "PIDS_DIR", tmp_path / "pids")
+    parent = procmap._proc_info(os.getppid())
+    if parent is None:
+        pytest.skip("no /proc")
+    names = (parent[2],)
+    assert procmap.write_mapping("conv-1", names)
+    assert procmap.lookup(names) == "conv-1"
+    assert procmap.lookup(("no-such-comm",)) is None
+
+
+def test_antigravity_tmux_wake_skips_approval_prompt(monkeypatch):
+    from agent_bus.doorbells import antigravity as ag
+
+    calls = []
+    monkeypatch.setattr(ag.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+    entry = {"tmux": {"socket": "/tmp/s", "pane": "%3"}, "state": "waiting for approval"}
+    assert not ag._tmux_wake(entry).pushed and not calls
+    entry["state"] = "working"  # busy: the line just queues
+    res = ag._tmux_wake(entry)
+    assert res.pushed and res.method == "tmux" and len(calls) == 2
+    assert calls[0][:4] == ["tmux", "-S", "/tmp/s", "send-keys"]
+    assert not ag._tmux_wake({"state": "working"}).pushed
+
+
+def test_closed_claims_are_kept_but_reported(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    from agent_bus.db import Database
+
+    db = Database(db_path=str(tmp_path / "bus.db"))
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()
+    db.register_agent("author", framework="antigravity")
+    db.register_session("dead-sess", "author", "antigravity", pid=proc.pid)
+    db.register_session("fresh-dead", "author", "antigravity", pid=proc.pid)
+    db.register_session("live-sess", "author", "antigravity", pid=os.getpid())
+    with db.get_connection() as conn:  # only sessions idle past the TTL count as closed
+        conn.execute("UPDATE sessions SET last_seen=last_seen-100000 WHERE session_id='dead-sess'")
+    for sid in ("dead-sess", "fresh-dead", "live-sess", "unknown-sess"):
+        db.set_claim(sid, "author")
+    assert db.closed_claim_sessions() == ["dead-sess"]
+    # a closed conversation keeps its identity so resuming it works
+    assert db.get_claim("dead-sess") == "author"
+    # pid=0 means "unknown": the stored pid must survive a hook re-registration
+    db.register_session("live-sess", "author", "antigravity", pid=0)
+    with db.get_connection() as conn:
+        assert conn.execute("SELECT pid FROM sessions WHERE session_id='live-sess'").fetchone()[0] == os.getpid()
+
+
+def test_icons_have_no_variation_selector(tmp_path):
+    from agent_bus import identity
+    from agent_bus.db import Database
+
+    assert all("\ufe0f" not in i for i in identity.ICON_PRESETS.values())
+    assert identity.validate_icon("\u270d\ufe0f")
+    db = Database(db_path=str(tmp_path / "bus.db"))
+    with db.get_connection() as conn:
+        conn.execute("UPDATE roles SET icon=char(9997,65039) WHERE role_id='author'")
+    db2 = Database(db_path=str(tmp_path / "bus.db"))  # re-init repairs built-ins
+    assert db2.get_role("author")["icon"] == identity.ICON_PRESETS["author"]
+
+
+def test_resolve_endpoint_reaches_idle_live_session(tmp_path):
+    import os
+
+    from agent_bus.db import Database
+
+    db = Database(db_path=str(tmp_path / "bus.db"))
+    db.register_agent("author", framework="antigravity")
+    db.register_session("idle-sess", "author", "antigravity", pid=os.getpid())
+    with db.get_connection() as conn:
+        conn.execute("UPDATE sessions SET last_seen=last_seen-100000")
+    assert db.resolve_endpoint("author")["session_id"] == "idle-sess"

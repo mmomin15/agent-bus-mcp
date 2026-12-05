@@ -1,6 +1,9 @@
-"""
-Universal Multi-Agent Communication Bus (agent-bus-mcp)
-Connects heterogeneous agents (Claude Code, Codex, Antigravity, DSH) over standard MCP and SQLite.
+"""Universal Multi-Agent Communication Bus (agent-bus-mcp).
+
+Connects heterogeneous agents (Claude Code, Codex, Antigravity, Cursor, DSH)
+over MCP, a shared SQLite WAL store and per-harness doorbell drivers.
 """
 
-__version__ = "1.0.0"
+from .constants import SERVER_VERSION
+
+__version__ = SERVER_VERSION

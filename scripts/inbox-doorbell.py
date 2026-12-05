@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-agent_id = sys.argv[1] if len(sys.argv) > 1 else "antigravity-lead"
+agent_id = sys.argv[1] if len(sys.argv) > 1 else "antigravity"
 timeout = float(sys.argv[2]) if len(sys.argv) > 2 else 600.0
 
 bell_file = Path.home() / ".agent-bus" / "doorbells" / f"{agent_id}.bell"

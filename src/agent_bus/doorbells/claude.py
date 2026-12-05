@@ -1,108 +1,140 @@
-"""
-Doorbell driver for Claude Code (CLI / Terminal mode).
-Communicates via Claude Code's native Unix Domain Socket messaging protocol
-(CLAUDE_CODE_MESSAGING_SOCKET with CLAUDE_CODE_MESSAGING_TOKEN).
+"""Doorbell driver for Claude Code.
+
+Claude Code exposes a native cross-session messaging socket through
+``CLAUDE_CODE_MESSAGING_SOCKET`` + ``CLAUDE_CODE_MESSAGING_TOKEN``. That contract
+is private and version-sensitive, so this driver:
+
+1. always writes the durable file doorbell first, then
+2. tries the native UDS for an active wakeup, and
+3. reports honestly whether the push succeeded.
 """
 
-import os
+from __future__ import annotations
+
 import json
+import os
 import socket
 from pathlib import Path
-from typing import Dict, Any, Tuple, Optional
+from typing import Any, Dict, Optional, Tuple
+
+from ..platform_info import HAS_AF_UNIX, socket_search_dirs
+from ..security import fence_peer_message
+from .base import DoorbellResult
 from .file_touch import FileTouchDoorbell
 
 
 class ClaudeDoorbell(FileTouchDoorbell):
-    """
-    Rings Claude Code using native Cross-Session Unix Domain Socket (UDS).
-    Falls back to file touch for offline archive and local inbox sync.
-    """
+    def ring(self, agent_info: Dict[str, Any], message_content: str) -> DoorbellResult:
+        # 1. Durable fallback / archive.
+        base = super().ring(agent_info, message_content)
 
-    def ring(self, agent_info: Dict[str, Any], message_content: str) -> bool:
-        # 1. Base file touch in ~/.agent-bus (archive / fallback)
-        ok = super().ring(agent_info, message_content)
-
-        # 2. Resolve socket and token
-        sock_path, token = self._resolve_socket_and_token(agent_info)
-        if not sock_path or not os.path.exists(sock_path):
-            return ok
-
-        # 3. Deliver via Claude Code native UDS
-        try:
-            from_agent = agent_info.get("from_agent", "agent-bus")
-            topic = agent_info.get("topic", "general")
-            prompt_text = (
-                f"【来自 {from_agent} 的消息】（主题: {topic}）：\n\n"
-                f"{message_content}\n\n"
-                f"（提示：消息已直接注入当前上下文，无需调用 bus_inbox。任务完成后调用 bus_send(to='{from_agent}', message='...') 回复即可）"
+        if not HAS_AF_UNIX:
+            return DoorbellResult(
+                ok=base.ok,
+                pushed=False,
+                method="file",
+                error="AF_UNIX unavailable on this platform",
             )
 
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s.settimeout(3.0)
-            s.connect(sock_path)
+        sock_path, token = self._resolve_socket_and_token(agent_info)
+        if not sock_path or not os.path.exists(sock_path):
+            return DoorbellResult(
+                ok=base.ok,
+                pushed=False,
+                method="file",
+                error="no live Claude messaging socket",
+            )
 
-            # Protocol: auth line (if token present), then user message line
-            if token:
-                auth_line = json.dumps({"type": "auth", "token": token}) + "\n"
-                s.sendall(auth_line.encode("utf-8"))
+        try:
+            payload = fence_peer_message(
+                from_agent=str(agent_info.get("from_agent") or "agent-bus"),
+                to_agent=str(agent_info.get("agent_id") or "claude"),
+                topic=str(agent_info.get("topic") or "general"),
+                trust=str(agent_info.get("trust") or "unverified"),
+                verified=bool(agent_info.get("sender_verified")),
+                message_id=str(agent_info.get("message_id") or ""),
+                content=message_content,
+            )
 
-            msg_line = json.dumps({
-                "type": "user",
-                "message": {
-                    "role": "user",
-                    "content": prompt_text
+            conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            conn.settimeout(3.0)
+            conn.connect(sock_path)
+            try:
+                if token:
+                    conn.sendall(
+                        (json.dumps({"type": "auth", "token": token}) + "\n").encode(
+                            "utf-8"
+                        )
+                    )
+                frame = {
+                    "type": "user",
+                    "message": {"role": "user", "content": payload},
                 }
-            }) + "\n"
-            s.sendall(msg_line.encode("utf-8"))
-            s.close()
-            return True
-        except Exception:
-            # Socket delivery failed, file touch succeeded as fallback
-            return ok
+                conn.sendall((json.dumps(frame, ensure_ascii=False) + "\n").encode("utf-8"))
+            finally:
+                conn.close()
+            return DoorbellResult(ok=True, pushed=True, method="uds")
+        except Exception as exc:  # socket errors are numerous; report, don't crash
+            return DoorbellResult(
+                ok=base.ok,
+                pushed=False,
+                method="file",
+                error="uds delivery failed: %s" % exc,
+            )
 
-    def _resolve_socket_and_token(self, agent_info: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    def _resolve_socket_and_token(
+        self, agent_info: Dict[str, Any]
+    ) -> Tuple[Optional[str], Optional[str]]:
         target = agent_info.get("doorbell_target")
         if target:
-            # Check if JSON encoded target {"socket": ..., "token": ...}
-            if target.startswith("{"):
+            text = str(target)
+            if text.startswith("{"):
                 try:
-                    d = json.loads(target)
-                    return d.get("socket"), d.get("token")
-                except Exception:
+                    data = json.loads(text)
+                    return data.get("socket"), data.get("token")
+                except (ValueError, TypeError):
                     pass
-            # Check if socket:token format
-            if ":" in target and "/" in target:
-                parts = target.rsplit(":", 1)
-                if os.path.exists(parts[0]):
-                    return parts[0], parts[1]
-            elif target.endswith(".sock") and os.path.exists(target):
-                # Try to get token from env if matches
+            if text.endswith(".sock") and os.path.exists(text):
                 env_sock = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET")
                 env_token = os.environ.get("CLAUDE_CODE_MESSAGING_TOKEN")
-                if env_sock == target:
-                    return target, env_token
-                return target, None
+                if env_sock == text:
+                    return text, env_token
+                return text, None
 
-        # Check current process environment
+        # The caller's own socket is only a valid fallback when the recipient
+        # really is a Claude session. Otherwise a generic agent whose name
+        # happens to contain "claude" would receive into the sender's session.
+        framework = str(agent_info.get("framework") or "").lower()
+        doorbell_type = str(agent_info.get("doorbell_type") or "").lower()
+        explicit_claude = "claude" in framework or doorbell_type in (
+            "claude",
+            "claude-code",
+        )
+        if not explicit_claude:
+            return None, None
+
         env_sock = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET")
         env_token = os.environ.get("CLAUDE_CODE_MESSAGING_TOKEN")
         if env_sock and os.path.exists(env_sock):
             return env_sock, env_token
 
-        # Check /tmp/cc-socks/ for active sockets
-        socks_dir = Path("/tmp/cc-socks")
-        if socks_dir.exists():
-            active_socks = sorted(socks_dir.glob("*.sock"), key=lambda x: x.stat().st_mtime, reverse=True)
-            if active_socks:
-                # Test connectivity to most recent socket
-                for s_path in active_socks:
-                    try:
-                        test_s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                        test_s.settimeout(0.5)
-                        test_s.connect(str(s_path))
-                        test_s.close()
-                        return str(s_path), env_token
-                    except Exception:
-                        continue
+        # Probe known socket directories, newest first.
+        for directory in socket_search_dirs():
+            if not directory.exists():
+                continue
+            sockets = sorted(
+                directory.glob("*.sock"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for path in sockets:
+                try:
+                    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    probe.settimeout(0.5)
+                    probe.connect(str(path))
+                    probe.close()
+                    return str(path), env_token
+                except OSError:
+                    continue
 
         return None, None

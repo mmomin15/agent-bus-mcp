@@ -1,50 +1,79 @@
-# agent-bus-mcp: System Architecture
+# agent-bus-mcp v2: System Architecture
 
 ## 1. Overview
 
-`agent-bus-mcp` is a decentralized, persistent, heterogeneous communication bus designed for multi-agent software engineering teams. It allows autonomous agents running on different runtimes (Claude Code, OpenAI Codex, Google Antigravity, DeepSeek Harness) to discover each other, send structured messages, and trigger reactive wakeups with sub-second latency.
+`agent-bus-mcp` is a local, persistent, heterogeneous message bus. Agents on
+different runtimes discover each other, exchange durable messages, and — where
+the harness exposes a channel — receive an active wakeup.
 
-## 2. Core Architectural Pillars
+It is deliberately **not** an agent runtime and **not** a new model protocol.
+It is a broker plus a set of adapters.
+
+## 2. Five layers
 
 ```
-+-------------------------------------------------------------------------+
-|                              Agent Tier                                 |
-|  [ Antigravity Lead ]   [ Claude Coordinator ]   [ DeepSeek Specialist ]|
-+-----------|-------------------------|-------------------------|---------+
-            | (MCP Tool / CLI)        | (MCP Tool / CLI)        |
-            +-------------------------+-------------------------+
-                                      |
-                                      v
-+-------------------------------------------------------------------------+
-|                           MCP Protocol Layer                            |
-|             JSON-RPC 2.0 over stdio (Model Context Protocol)             |
-|       Tools: bus_send, bus_inbox, bus_history, bus_register, etc.       |
-+-------------------------------------|-----------------------------------+
-                                      |
-                     +----------------+----------------+
-                     |                                 |
-                     v                                 v
-+------------------------------------+ +----------------------------------+
-|           Storage Engine           | |        Doorbell Subsystem        |
-|  - SQLite 3 with WAL journal mode  | |  - Heterogeneous Wakeup Drivers  |
-|  - ACID transactional consistency  | |  - Antigravity Reactive Wakeup   |
-|  - Complete audit history trail    | |  - Chat UI API direct injection  |
-|  - Zero multi-process collisions   | |  - DSH FIFO / Socket signals     |
-+------------------------------------+ +----------------------------------+
+┌──────────────────────────────────────────────────────────────┐
+│ Behaviour   Skill / hooks / AGENTS.md                        │
+│             when to check the inbox, how to reply            │
+├──────────────────────────────────────────────────────────────┤
+│ Adapter     MCP server (JSON-RPC 2.0 over stdio)             │
+│             bus_send · bus_inbox · bus_ack · bus_history     │
+├──────────────────────────────────────────────────────────────┤
+│ Broker      SQLite WAL at ~/.agent-bus/bus.db                │
+│             agents · messages · receipts · idempotency       │
+├──────────────────────────────────────────────────────────────┤
+│ Delivery    Doorbell drivers                                 │
+│             claude(UDS) · antigravity(FIFO) · dsh(socket)    │
+│             codex/cursor/file(poll)                          │
+├──────────────────────────────────────────────────────────────┤
+│ Security    Bearer tokens + provenance fence                 │
+└──────────────────────────────────────────────────────────────┘
 ```
 
-### Pillar 1: Protocol Standard (MCP JSON-RPC 2.0)
-Rather than requiring LLMs to craft fragile shell commands or parse raw strings, `agent-bus-mcp` exposes clean, standard Tool Call interfaces (`bus_send`, `bus_inbox`, `bus_history`). Any model capable of tool use can participate natively.
+## 3. Storage
 
-### Pillar 2: Storage & Concurrency (SQLite WAL)
 - Location: `~/.agent-bus/bus.db`
-- **WAL Mode (`PRAGMA journal_mode=WAL;`)**: Allows concurrent readers and writers across different processes without database locking errors.
-- **Addressing**: Every message is indexed by `(to_agent, status)` and `(from_agent, to_agent)`. Multiple instances of the same model runtime will never collide or overwrite each other's messages.
-- **Auditability**: Messages are marked as `delivered` and `read` with microsecond-level timestamps, preserving the full conversation history.
+- `PRAGMA journal_mode=WAL` allows concurrent readers and one writer across
+  many MCP server processes.
+- `agents` holds the **stable identity** (`agent_id`, display name, role,
+  framework), doorbell target, liveness and a token hash.
+- `sessions` maps each ephemeral `session_id` (one per harness conversation) to
+  its owning `agent_id`, with the live doorbell endpoint and `last_seen`.
+  Sending to an identity resolves the newest live session; sending to a session
+  id resolves back to its identity.
+- `claims` records the **user-confirmed** identity for a specific session.
+  Workspace/global bindings are suggestions; a new conversation has no claim
+  and is therefore unclaimed until the user confirms one. Existing sessions are
+  grandfathered once by the v2 → v3 migration.
+- `messages` holds the full lifecycle and delivery evidence.
+- Indexes: `(to_agent, status)`, `(from_agent, to_agent)`, `(status, expires_at)`
+  and a partial unique index on `(from_agent, idempotency_key)`.
 
-### Pillar 3: Heterogeneous Doorbell Wakeup
-LLMs in terminal or chat interfaces enter an `idle` state between turns. Without an active trigger, messages written to disk remain unread until human intervention.
-`agent-bus-mcp` solves this via **Doorbell Drivers**:
-- **Antigravity Driver**: Touches target bell files and bridges into the platform background task runner. Antigravity detects task completion and automatically resumes execution with high priority (measured wakeup latency: **< 0.7 seconds**).
-- **Claude Code Driver**: Leverages Chat UI turn dispatch or pre-invocation polling.
-- **DeepSeek Harness Driver**: Writes wake tokens into Unix named pipes (`.fifo`) or domain sockets.
+## 4. Delivery
+
+`send_message` inserts `queued`. A doorbell driver then returns a structured
+`DoorbellResult(ok, pushed, method, error)`:
+
+- `ok` — durably in the recipient's inbox.
+- `pushed` — a live runtime was actively woken.
+- `method` — which transport ran.
+
+Only `ok=True` moves the message to `delivered`. A failed push keeps it
+`queued`, records `last_error`, and increments `attempts`; after the retry
+budget it becomes `failed`.
+
+## 5. Identity and trust
+
+- Every registered agent can hold a bearer token (`ab_...`).
+- SQLite stores only `sha256(token)`; the plaintext lives in
+  `~/.agent-bus/tokens/<agent>.token` (0600).
+- `bus_send` authenticates the sender. `AGENT_BUS_TRUST_POLICY=verified_only`
+  rejects unauthenticated peers.
+- Injected content is fenced as untrusted data, not instructions.
+
+## 6. Why not just MCP or just a Skill
+
+- MCP is pull-based: it exposes tools, but cannot wake a sleeping agent.
+- A Skill is prompt-level guidance: it cannot move bytes between processes.
+- The bus needs all three: shared storage, an MCP adapter, and per-harness
+  delivery drivers.

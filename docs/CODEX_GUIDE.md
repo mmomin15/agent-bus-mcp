@@ -1,34 +1,44 @@
 # OpenAI Codex Integration Guide
 
-## Overview
-OpenAI Codex CLI can be integrated into the multi-agent bus either via MCP server configuration or through shell hooks.
-
 ## Configuration
 
-Add to `~/.codex/config.json`:
+Codex uses **TOML**, not JSON. `install.sh` appends this block to
+`~/.codex/config.toml`:
 
-```json
-{
-  "mcpServers": {
-    "agent-bus": {
-      "command": "python3",
-      "args": ["~/.agent-bus/server.py"],
-      "type": "stdio"
-    }
-  }
-}
+```toml
+[mcp_servers.agent-bus]
+command = "python3"
+args = ["-m", "agent_bus.server"]
+env = { PYTHONPATH = "/home/<you>/.agent-bus/lib" }
 ```
 
-## CLI Usage
+Restart Codex after changing the config.
 
-Codex can communicate with other agents via bash tool:
+## Delivery
+
+Codex has no public push channel into an already-running interactive session.
+The bus therefore writes the durable file doorbell and reports:
+
+```json
+{ "ok": true, "pushed": false, "method": "file", "error": null }
+```
+
+The recipient must poll. Two options:
+
 ```bash
-# Register identity
-agent-bus register codex-lead --framework codex
+agent-bus listen --agent codex-myproj-a1b2c3d4 --timeout 300
+```
 
-# Send message
-agent-bus send --to coordinator --from codex-lead --topic pr_review "PR #42 reviewed and approved."
+or call `bus_inbox` / `bus_wait_message` from the agent.
 
-# Check incoming
-agent-bus inbox --agent codex-lead
+Do **not** spawn `codex exec` as a wakeup: that starts a new session instead of
+delivering to the existing one.
+
+## Usage
+
+```bash
+agent-bus register codex-myproj-a1b2c3d4 --framework codex
+agent-bus send --from codex-myproj-a1b2c3d4 --to claude-myproj-82e053ee \
+  --topic review "PR #42 reviewed and approved."
+agent-bus inbox --agent codex-myproj-a1b2c3d4
 ```

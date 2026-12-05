@@ -1,184 +1,809 @@
 #!/usr/bin/env python3
-"""
-CLI entry point for agent-bus-mcp.
-"""
+"""Command-line interface for agent-bus v2."""
 
-import sys
-import os
+from __future__ import annotations
+
 import argparse
+import json
+import os
+import sys
 import time
 from pathlib import Path
+from typing import Any, Dict
 
-# Ensure package importability
-current_dir = Path(__file__).resolve().parent
-src_dir = current_dir.parent
-if str(src_dir) not in sys.path:
-    sys.path.insert(0, str(src_dir))
+_current_dir = Path(__file__).resolve().parent
+_src_dir = _current_dir.parent
+if str(_src_dir) not in sys.path:
+    sys.path.insert(0, str(_src_dir))
 
-from agent_bus.db import Database
-from agent_bus.doorbells import DoorbellManager
+from agent_bus import identity  # noqa: E402
+from agent_bus.constants import (  # noqa: E402
+    DEFAULT_AGENT_TTL_SECONDS,
+    DEFAULT_INBOX_LIMIT,
+    DEFAULT_MAX_CONTENT_BYTES,
+    MAX_INBOX_LIMIT,
+    TRUST_UNVERIFIED,
+    TRUST_VERIFIED,
+)
+from agent_bus.db import Database  # noqa: E402
+from agent_bus.doorbells import DoorbellManager  # noqa: E402
+from agent_bus.platform_info import capabilities  # noqa: E402
+from agent_bus.security import load_token, save_token  # noqa: E402
 
 
-def cmd_send(args, db: Database, doorbells: DoorbellManager):
-    res = db.send_message(
+def _sender_token(sender: str, explicit: str = "") -> str:
+    return explicit or os.environ.get("AGENT_BUS_TOKEN") or (load_token(sender) or "")
+
+
+def cmd_send(args: argparse.Namespace, db: Database, doorbells: DoorbellManager) -> int:
+    content = args.content
+    if len(content.encode("utf-8")) > DEFAULT_MAX_CONTENT_BYTES:
+        print("❌ Message exceeds %d bytes" % DEFAULT_MAX_CONTENT_BYTES, file=sys.stderr)
+        return 2
+
+    token = _sender_token(args.sender, args.auth_token)
+    verified = bool(token) and db.verify_sender(args.sender, token)
+    if args.require_auth and not verified:
+        print("❌ Sender is not authenticated (use `agent-bus register` first)", file=sys.stderr)
+        return 3
+
+    resolved_to, agent_info = db.resolve_recipient(args.to)
+    result = db.send_message(
         from_agent=args.sender,
-        to_agent=args.to,
-        content=args.content,
+        to_agent=resolved_to,
+        content=content,
         topic=args.topic,
-        conversation_id=args.conv
+        conversation_id=args.conv,
+        ttl=args.ttl,
+        idempotency_key=args.idempotency_key,
+        sender_verified=verified,
+        trust=TRUST_VERIFIED if verified else TRUST_UNVERIFIED,
     )
-    agent_info = db.get_agent(args.to)
-    if not agent_info:
-        agent_info = {"agent_id": args.to, "framework": "generic", "doorbell_type": "file"}
-    doorbells.ring(agent_info, args.content)
-    print(f"✅ Delivered message #{res['message_id']} from [{args.sender}] -> [{args.to}] (topic: {args.topic})")
+
+    if result.get("idempotent"):
+        print("ℹ️  Duplicate send (idempotency_key); message #%s already exists." % result["message_id"])
+        return 0
+
+    info: Dict[str, Any] = dict(agent_info or {
+        "agent_id": resolved_to,
+        "framework": "generic",
+        "doorbell_type": "file",
+        "doorbell_target": str(Path.home() / ".agent-bus" / "doorbells" / ("%s.bell" % resolved_to)),
+    })
+    info.update(
+        from_agent=args.sender,
+        topic=args.topic,
+        message_id=result["message_id"],
+        trust=result["trust"],
+        sender_verified=verified,
+    )
+    delivery = doorbells.ring(info, content)
+    if delivery.ok:
+        db.mark_delivered(result["message_id"], delivery.method)
+        result["status"] = "delivered"
+    else:
+        db.mark_delivery_failed(result["message_id"], delivery.error or "unknown")
+
+    if resolved_to != args.to:
+        print("ℹ️  Alias '%s' resolved to '%s'" % (args.to, resolved_to))
+    print(
+        "✅ #%s [%s] %s -> %s | status=%s | delivery=%s (pushed=%s)"
+        % (
+            result["message_id"][:8],
+            args.topic,
+            args.sender,
+            resolved_to,
+            result["status"],
+            delivery.method,
+            delivery.pushed,
+        )
+    )
+    if delivery.error:
+        print("   note: %s" % delivery.error)
+    return 0 if delivery.ok else 1
 
 
-def cmd_inbox(args, db: Database):
-    unread_only = not args.all
-    msgs = db.fetch_inbox(
-        agent_name=args.agent,
-        unread_only=unread_only,
+def cmd_inbox(args: argparse.Namespace, db: Database) -> int:
+    db.expire_messages()
+    messages = db.fetch_inbox(
+        args.agent,
+        unread_only=not args.all,
         mark_read=not args.no_mark_read,
-        limit=args.limit
+        limit=min(args.limit, MAX_INBOX_LIMIT),
     )
-    if not msgs:
-        status_str = "unread " if unread_only else ""
-        print(f"Inbox empty: No {status_str}messages for [{args.agent}].")
-        return
+    if not messages:
+        print("Inbox empty for [%s]." % args.agent)
+        return 0
 
-    print(f"📬 === Inbox for [{args.agent}] ({len(msgs)} messages) ===")
-    for m in msgs:
-        ts_str = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(m['created_at']))
-        print(f"\n[#{m['message_id']}] From: {m['from']} | Topic: {m['topic']} | Time: {ts_str}")
-        print(m['content'])
+    print("📬 Inbox for [%s] (%d messages)" % (args.agent, len(messages)))
+    for message in messages:
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(message["created_at"]))
+        print(
+            "\n[%s] from=%s topic=%s trust=%s status=%s at=%s"
+            % (
+                message["message_id"][:8],
+                message["from"],
+                message["topic"],
+                message["trust"],
+                message["status"],
+                stamp,
+            )
+        )
+        print(message["content"])
+    return 0
 
 
-def cmd_history(args, db: Database):
+def cmd_ack(args: argparse.Namespace, db: Database) -> int:
+    result = db.ack_message(args.agent, args.message_ids)
+    print("✅ Acked %d message(s): %s" % (result["acked"], ", ".join(result["message_ids"]) or "-"))
+    return 0
+
+
+def cmd_history(args: argparse.Namespace, db: Database) -> int:
     history = db.fetch_history(args.agent_a, args.agent_b, limit=args.limit)
     if not history:
-        print(f"No dialogue history found between [{args.agent_a}] and [{args.agent_b}].")
-        return
+        print("No dialogue between [%s] and [%s]." % (args.agent_a, args.agent_b))
+        return 0
+    print("📜 History: [%s] <-> [%s] (%d messages)" % (args.agent_a, args.agent_b, len(history)))
+    for message in history:
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(message["created_at"]))
+        print(
+            "\n[%s] %s -> %s [%s] (%s) trust=%s"
+            % (
+                message["message_id"][:8],
+                message["from"],
+                message["to"],
+                message["topic"],
+                stamp,
+                message["trust"],
+            )
+        )
+        print(message["content"])
+    return 0
 
-    print(f"📜 === Dialogue History: [{args.agent_a}] <-> [{args.agent_b}] ({len(history)} messages) ===")
-    for m in history:
-        ts_str = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(m['created_at']))
-        print(f"\n[#{m['message_id']}] {m['from']} -> {m['to']} [{m['topic']}] ({ts_str}):")
-        print(m['content'])
+
+def cmd_agents(args: argparse.Namespace, db: Database) -> int:
+    agents = db.list_agents(DEFAULT_AGENT_TTL_SECONDS)
+    print(
+        "%-22s %-12s %-12s %-9s %-10s %s"
+        % ("AGENT ID", "ROLE", "FRAMEWORK", "STATUS", "TRUST", "CURRENT SESSION")
+    )
+    print("-" * 110)
+    for agent in agents:
+        print(
+            "%-22s %-12s %-12s %-9s %-10s %s"
+            % (
+                agent["agent_id"][:22],
+                (agent.get("role") or "-")[:12],
+                agent["framework"][:12],
+                agent["status"],
+                agent["trust_level"] or "-",
+                agent.get("current_session") or "-",
+            )
+        )
+    return 0
 
 
-def cmd_agents(args, db: Database):
-    agents = db.list_agents()
-    print(f"{'AGENT ID':<25} {'FRAMEWORK':<15} {'STATUS':<10} {'DOORBELL TARGET'}")
-    print("-" * 80)
-    for a in agents:
-        print(f"{a['agent_id']:<25} {a['framework']:<15} {a['status']:<10} {a.get('doorbell_target') or '-'}")
-
-
-def cmd_register(args, db: Database):
-    res = db.register_agent(
+def cmd_register(args: argparse.Namespace, db: Database) -> int:
+    if args.name or args.role:
+        identity.set_identity(
+            args.agent_id, args.name or "", args.role or "", args.framework or ""
+        )
+    result = db.register_agent(
         agent_id=args.agent_id,
         framework=args.framework,
         doorbell_type=args.doorbell_type,
-        doorbell_target=args.doorbell_target
+        doorbell_target=args.doorbell_target,
+        issue_token=True,
+        display_name=args.name or None,
+        role=args.role or None,
+        ephemeral=False,
     )
-    print(f"✅ Registered agent [{res['agent_id']}] ({res['framework']}) with target: {res['doorbell_target']}")
+    token = result.pop("token", None)
+    if token:
+        save_token(args.agent_id, token)
+    print("✅ Registered [%s] (%s)" % (result["agent_id"], result["framework"]))
+    print("   doorbell: %s" % result["doorbell_target"])
+    if token:
+        print("   token:    %s" % token)
+        print("   (stored at %s, mode 0600; shown once)" % (Path.home() / ".agent-bus" / "tokens"))
+    return 0
 
 
-def cmd_listen(args, db: Database):
+def cmd_heartbeat(args: argparse.Namespace, db: Database) -> int:
+    ok = db.heartbeat(args.agent)
+    print("✅ Heartbeat recorded for [%s]" % args.agent if ok else "❌ Unknown agent [%s]" % args.agent)
+    return 0 if ok else 1
+
+
+def cmd_token(args: argparse.Namespace, db: Database) -> int:
+    agent = db.get_agent(args.agent)
+    if not agent:
+        print("❌ Unknown agent [%s]" % args.agent, file=sys.stderr)
+        return 1
+    if args.rotate:
+        token = db.rotate_token(args.agent)
+        if not token:
+            print("❌ Could not rotate token", file=sys.stderr)
+            return 1
+        save_token(args.agent, token)
+        print("🔑 New token for [%s]: %s" % (args.agent, token))
+        print("   (shown once; stored at %s)" % (Path.home() / ".agent-bus" / "tokens"))
+        return 0
+    print("agent:    %s" % args.agent)
+    print("token_id: %s" % (agent.get("token_id") or "-"))
+    print("file:     %s" % (Path.home() / ".agent-bus" / "tokens" / ("%s.token" % args.agent)))
+    print("present:  %s" % bool(load_token(args.agent)))
+    return 0
+
+
+def _detect_harness() -> str:
+    if os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get(
+        "CLAUDE_CODE_MESSAGING_SOCKET"
+    ):
+        return "claude-code"
+    if os.environ.get("AGY_SESSION_ID") or any(
+        k.startswith("ANTIGRAVITY_") for k in os.environ
+    ):
+        return "antigravity"
+    if os.environ.get("DSH_HOME"):
+        return "dsh"
+    if os.environ.get("CODEX_HOME"):
+        return "codex"
+    if os.environ.get("CURSOR_SESSION_ID"):
+        return "cursor"
+    return "generic"
+
+
+def _default_session_id(harness: str) -> str:
+    harness = (harness or "").lower()
+    if harness in ("claude", "claude-code"):
+        return os.environ.get("CLAUDE_CODE_SESSION_ID") or "claude-%x" % os.getpid()
+    if harness == "antigravity":
+        return os.environ.get("AGY_SESSION_ID") or "antigravity-%x" % os.getpid()
+    if harness == "dsh":
+        return os.environ.get("DSH_SESSION_ID") or "dsh-%x" % os.getpid()
+    if harness == "codex":
+        return os.environ.get("CODEX_SESSION_ID") or "codex-%x" % os.getpid()
+    if harness == "cursor":
+        return os.environ.get("CURSOR_SESSION_ID") or "cursor-%x" % os.getpid()
+    return "generic-%x" % os.getpid()
+
+
+def cmd_whoami(args: argparse.Namespace, db: Database) -> int:
+    harness = args.harness or _detect_harness()
+    session_id = args.session_id or _default_session_id(harness)
+    claimed = db.get_claim(session_id)
+    ident = identity.resolve_claimed(
+        harness,
+        session_id,
+        args.workspace or os.getcwd(),
+        claimed_agent_id=claimed,
+        role_lookup=db.get_role,
+    )
+    ident = identity.enforce_registered(
+        ident, db.get_role(ident.agent_id), harness, session_id, args.workspace or os.getcwd()
+    )
+    print(json.dumps(ident.as_dict(), ensure_ascii=False, indent=2))
+    return 0
+
+
+def _require_registered_role(db: Database, agent_id: str) -> bool:
+    if db.get_role(agent_id):
+        return True
+    names = ", ".join(r["role_id"] for r in db.list_roles())
+    print(
+        "❌ 角色 '%s' 未在基盘注册，不能使用。\n"
+        "   已注册: %s\n"
+        "   新增角色: agent-bus role add %s --icon <emoji> --description <说明>"
+        % (agent_id, names, agent_id),
+        file=sys.stderr,
+    )
+    return False
+
+
+def cmd_role_list(args: argparse.Namespace, db: Database) -> int:
+    print("%-4s %-14s %-8s %s" % ("图标", "ROLE", "类型", "说明"))
+    print("-" * 70)
+    for r in db.list_roles():
+        print(
+            "%-4s %-14s %-8s %s"
+            % (r["icon"], r["role_id"], "内置" if r.get("builtin") else "自定义", r.get("description") or "")
+        )
+    return 0
+
+
+def cmd_role_add(args: argparse.Namespace, db: Database) -> int:
+    try:
+        role = db.add_role(args.role_id, args.icon, args.name, args.description)
+    except ValueError as exc:
+        print("❌ %s" % exc, file=sys.stderr)
+        return 1
+    print("✅ 已注册角色 %s %s" % (role["icon"], role["role_id"]))
+    if role.get("description"):
+        print("   %s" % role["description"])
+    return 0
+
+
+def cmd_role_update(args: argparse.Namespace, db: Database) -> int:
+    try:
+        ok = db.update_role(args.role_id, args.icon, args.name, args.description)
+    except ValueError as exc:
+        print("❌ %s" % exc, file=sys.stderr)
+        return 1
+    print("✅ 已更新 %s" % args.role_id if ok else "❌ 角色不存在: %s" % args.role_id)
+    return 0 if ok else 1
+
+
+def cmd_role_remove(args: argparse.Namespace, db: Database) -> int:
+    try:
+        db.remove_role(args.role_id)
+    except ValueError as exc:
+        print("❌ %s" % exc, file=sys.stderr)
+        return 1
+    print("✅ 已删除角色 %s" % args.role_id)
+    return 0
+
+
+def _cmd_role(args: argparse.Namespace, db: Database) -> int:
+    handlers = {
+        "list": cmd_role_list,
+        "add": cmd_role_add,
+        "update": cmd_role_update,
+        "remove": cmd_role_remove,
+    }
+    handler = handlers.get(getattr(args, "role_command", None) or "list")
+    return handler(args, db)
+
+
+def cmd_identity_claim(args: argparse.Namespace, db: Database) -> int:
+    harness = args.harness or _detect_harness()
+    workspace = args.workspace or os.getcwd()
+
+    agent_id = (args.agent_id or "").strip()
+    if not agent_id:
+        suggestion = identity.resolve(harness, None, workspace)
+        agent_id = suggestion.agent_id if suggestion.stable else ""
+    if not agent_id:
+        print(
+            "❌ 未指定 agent_id，且本工作区没有建议角色。\n"
+            "   usage: agent-bus identity claim reviewer --role reviewer",
+            file=sys.stderr,
+        )
+        return 1
+
+    if not _require_registered_role(db, agent_id):
+        return 1
+
+    session_id = args.session_id or _default_session_id(harness)
+    db.set_claim(session_id, agent_id)
+
+    if args.name or args.framework:
+        identity.set_identity(agent_id, args.name, agent_id, args.framework)
+    if not db.get_agent(agent_id):
+        db.register_agent(
+            agent_id,
+            framework=args.framework or harness,
+            display_name=args.name or None,
+            role=args.role or None,
+            ephemeral=False,
+        )
+
+    if args.remember == "workspace":
+        path = identity.use_in_workspace(agent_id, workspace)
+        print("   remembered for workspace: %s" % path)
+    elif args.remember == "global":
+        identity.set_default(agent_id)
+        print("   remembered as global default (still requires confirmation)")
+
+    print("✅ 会话已确认身份")
+    print("   session:  %s" % session_id)
+    print("   agent_id: %s" % agent_id)
+    return 0
+
+
+def cmd_identity_icons(args: argparse.Namespace, db: Database) -> int:
+    print("预设图标（按 agent_id 或 role 匹配；未匹配用 %s）" % identity.DEFAULT_ICON)
+    for name, icon in identity.ICON_PRESETS.items():
+        print("  %s  %s" % (icon, name))
+    print("\n新增角色（含图标）: agent-bus role add <id> --icon 🐙 --description <说明>")
+    return 0
+
+
+def cmd_identity_unclaim(args: argparse.Namespace, db: Database) -> int:
+    removed = 0
+    for sid in args.session_ids:
+        if db.get_claim(sid):
+            db.clear_claim(sid)
+            removed += 1
+            print("removed claim: %s" % sid)
+        else:
+            print("no such claim: %s" % sid)
+    return 0 if removed else 1
+
+
+def cmd_identity_claims(args: argparse.Namespace, db: Database) -> int:
+    closed = set(db.closed_claim_sessions())
+    claims = db.list_claims()
+    if not claims:
+        print("No session claims. New conversations start unclaimed.")
+        return 0
+    print("%-40s %-18s %-20s %s" % ("SESSION ID", "AGENT ID", "CLAIMED AT", "STATE"))
+    print("-" * 90)
+    for claim in claims:
+        stamp = time.strftime(
+            "%Y-%m-%d %H:%M:%S", time.localtime(claim["claimed_at"])
+        )
+        print(
+            "%-40s %-18s %-20s %s"
+            % (
+                claim["session_id"][:40],
+                claim["agent_id"][:18],
+                stamp,
+                "closed (kept for resume)" if claim["session_id"] in closed else "",
+            )
+        )
+    return 0
+
+
+def cmd_identity_set(args: argparse.Namespace, db: Database) -> int:
+    if not _require_registered_role(db, args.agent_id):
+        return 1
+    identity.set_identity(args.agent_id, args.name, args.role, args.framework)
+    db.register_agent(
+        args.agent_id,
+        framework=args.framework or "generic",
+        display_name=args.name or None,
+        role=args.role or None,
+        ephemeral=False,
+    )
+    scope = getattr(args, "scope", "none") or "none"
+    if scope == "workspace":
+        path = identity.use_in_workspace(
+            args.agent_id, args.workspace or os.getcwd()
+        )
+        print("   bound:     %s" % path)
+    elif scope == "global":
+        identity.set_default(args.agent_id)
+        print("   bound:     global default")
+    print("✅ Identity [%s] (suggestion for future conversations)" % args.agent_id)
+    print("   note: each new conversation must confirm it:")
+    print("         agent-bus identity claim %s" % args.agent_id)
+    if args.name:
+        print("   name:      %s" % args.name)
+    if args.role:
+        print("   role:      %s" % args.role)
+    if args.framework:
+        print("   framework: %s" % args.framework)
+    if scope == "none":
+        print("   bind it:   agent-bus identity use %s --workspace <path>" % args.agent_id)
+        print("              or: AGENT_BUS_AGENT_ID=%s <harness>" % args.agent_id)
+    return 0
+
+
+def cmd_identity_list(args: argparse.Namespace, db: Database) -> int:
+    data = identity.list_identities()
+    if not data:
+        print("No identities configured. Use: agent-bus identity set <id> --role <role>")
+        return 0
+    print("%-20s %-18s %-12s %s" % ("AGENT ID", "DISPLAY NAME", "ROLE", "FRAMEWORK"))
+    print("-" * 72)
+    for agent_id, meta in sorted(data.items()):
+        print(
+            "%-20s %-18s %-12s %s"
+            % (
+                agent_id[:20],
+                (meta.get("display_name") or "-")[:18],
+                (meta.get("role") or "-")[:12],
+                meta.get("framework") or "-",
+            )
+        )
+    return 0
+
+
+def cmd_identity_show(args: argparse.Namespace, db: Database) -> int:
+    ident = identity.resolve(
+        args.harness, args.session_id or None, args.workspace or os.getcwd()
+    )
+    print(json.dumps(ident.as_dict(), ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_identity_use(args: argparse.Namespace, db: Database) -> int:
+    if not _require_registered_role(db, args.agent_id):
+        return 1
+    path = identity.use_in_workspace(args.agent_id, args.workspace or os.getcwd())
+    print("✅ Workspace bound: %s -> %s" % (path, args.agent_id))
+    return 0
+
+
+def _cmd_identity(args: argparse.Namespace, db: Database) -> int:
+    if args.identity_command == "set":
+        return cmd_identity_set(args, db)
+    if args.identity_command == "list":
+        return cmd_identity_list(args, db)
+    if args.identity_command == "show":
+        return cmd_identity_show(args, db)
+    if args.identity_command == "use":
+        return cmd_identity_use(args, db)
+    if args.identity_command == "claim":
+        return cmd_identity_claim(args, db)
+    if args.identity_command == "icons":
+        return cmd_identity_icons(args, db)
+    if args.identity_command == "claims":
+        return cmd_identity_claims(args, db)
+    if args.identity_command == "unclaim":
+        return cmd_identity_unclaim(args, db)
+    print("usage: agent-bus identity {set|list|show|use|claim|claims|unclaim}")
+    return 1
+
+
+def _hook_command() -> str:
+    return "python3 %s" % (Path.home() / ".agent-bus" / "bin" / "agent-bus-hook.py")
+
+
+def _hooks_snippet(harness: str) -> Dict[str, Any]:
+    command = _hook_command()
+    if harness == "antigravity":
+        handler = {"type": "command", "command": command, "timeout": 15}
+        return {
+            "agent-bus": {
+                "enabled": True,
+                "SessionStart": [dict(handler)],
+                "PreInvocation": [dict(handler)],
+                "Stop": [dict(handler)],
+            }
+        }
+    return {
+        "hooks": {
+            event: [
+                {"hooks": [{"type": "command", "command": command, "timeout": 15}]}
+            ]
+            for event in ("SessionStart", "UserPromptSubmit", "Stop")
+        }
+    }
+
+
+def _backup(path: Path) -> None:
+    if path.exists():
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        path.with_name(path.name + ".agent-bus.backup." + stamp).write_text(
+            path.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+
+
+def _write_json(path: Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def cmd_hooks_show(args: argparse.Namespace, db: Database) -> int:
+    print(json.dumps(_hooks_snippet(args.harness), indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_hooks_install(args: argparse.Namespace, db: Database) -> int:
+    harness = args.harness
+    snippet = _hooks_snippet(harness)
+    command = _hook_command()
+
+    if harness == "antigravity":
+        path = Path.home() / ".gemini" / "config" / "hooks.json"
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        data["agent-bus"] = snippet["agent-bus"]
+        _backup(path)
+        _write_json(path, data)
+        print("✅ Antigravity hooks merged: %s" % path)
+        print("   events: SessionStart, PreInvocation, Stop")
+        return 0
+
+    path = Path.home() / ".claude" / "settings.json"
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    hooks = data.setdefault("hooks", {})
+    for event, groups in snippet["hooks"].items():
+        existing = hooks.setdefault(event, [])
+        already = any(
+            "agent-bus-hook.py" in handler.get("command", "")
+            for group in existing
+            for handler in group.get("hooks", [])
+        )
+        if not already:
+            existing.extend(groups)
+    _backup(path)
+    _write_json(path, data)
+    print("✅ Claude Code hooks merged: %s" % path)
+    print("   events: SessionStart, UserPromptSubmit, Stop")
+    print("   command: %s" % command)
+    return 0
+
+
+def _cmd_hooks(args: argparse.Namespace, db: Database) -> int:
+    if getattr(args, "hooks_command", None) == "install":
+        return cmd_hooks_install(args, db)
+    if not hasattr(args, "harness"):
+        print("usage: agent-bus hooks {show|install} --harness claude|antigravity")
+        return 1
+    return cmd_hooks_show(args, db)
+
+
+def cmd_platform(args: argparse.Namespace, db: Database) -> int:
+    print(json.dumps(capabilities(), ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_stats(args: argparse.Namespace, db: Database) -> int:
+    print(json.dumps({"stats": db.stats(), "platform": capabilities()}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_listen(args: argparse.Namespace, db: Database) -> int:
     agent_id = args.agent
-    bell_file = Path.home() / ".agent-bus" / "doorbells" / f"{agent_id}.bell"
-    inbox_file = Path.home() / ".agent-bus" / "inbox" / f"{agent_id}.msg"
-
-    bell_file.parent.mkdir(parents=True, exist_ok=True)
-    if not bell_file.exists():
-        bell_file.touch()
-
-    start_mtime = bell_file.stat().st_mtime
-
-    timeout = args.timeout
-    start_t = time.time()
-    print(f"👂 Listening for doorbells on [{agent_id}] (timeout {timeout}s)...", flush=True)
-    while time.time() - start_t < timeout:
-        if bell_file.exists() and bell_file.stat().st_mtime > start_mtime:
-            print(f"🔔 Doorbell rung for [{agent_id}]!", flush=True)
-            msgs = db.fetch_inbox(agent_name=agent_id, unread_only=True, mark_read=True)
-            if msgs:
-                for m in msgs:
-                    ts_str = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(m['created_at']))
-                    print(f"\n【来自 {m['from']} 的实时消息】（主题: {m['topic']} | 时间: {ts_str}）\n{m['content']}", flush=True)
-            elif inbox_file.exists():
-                try:
-                    content = inbox_file.read_text(encoding="utf-8").strip()
-                    if content:
-                        print(f"\n【收件箱内容】：\n{content}", flush=True)
-                except Exception:
-                    pass
-            sys.exit(0)
-        time.sleep(0.1)
-    print("⏰ Listen timeout.", flush=True)
-    sys.exit(1)
+    print("👂 Listening for [%s] (timeout %.0fs)..." % (agent_id, args.timeout), flush=True)
+    start = time.time()
+    while time.time() - start < args.timeout:
+        messages = db.fetch_inbox(agent_id, unread_only=True, mark_read=True, limit=DEFAULT_INBOX_LIMIT)
+        if messages:
+            for message in messages:
+                stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(message["created_at"]))
+                print(
+                    "\n🔔 [%s] from=%s topic=%s trust=%s at=%s"
+                    % (message["message_id"][:8], message["from"], message["topic"], message["trust"], stamp),
+                    flush=True,
+                )
+                print(message["content"], flush=True)
+            return 0
+        time.sleep(0.2)
+    print("⏰ Listen timeout.")
+    return 1
 
 
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Universal Multi-Agent Communication Bus (v2)")
+    sub = parser.add_subparsers(dest="command")
 
-def main():
-    parser = argparse.ArgumentParser(description="Universal Multi-Agent Communication Bus CLI")
-    subparsers = parser.add_subparsers(dest="command")
+    p_send = sub.add_parser("send", help="Send a message")
+    p_send.add_argument("--to", required=True)
+    p_send.add_argument("--from", dest="sender", default="user")
+    p_send.add_argument("--topic", default="general")
+    p_send.add_argument("--conv", default="")
+    p_send.add_argument("--ttl", type=float, default=None)
+    p_send.add_argument("--idempotency-key", default=None)
+    p_send.add_argument("--auth-token", default="")
+    p_send.add_argument("--require-auth", action="store_true")
+    p_send.add_argument("content")
 
-    # send
-    p_send = subparsers.add_parser("send", help="Send a message to another agent")
-    p_send.add_argument("--to", required=True, help="Target agent ID")
-    p_send.add_argument("--from", dest="sender", default="user", help="Sender agent ID (default: user)")
-    p_send.add_argument("--topic", default="general", help="Message topic")
-    p_send.add_argument("--conv", default="", help="Conversation ID")
-    p_send.add_argument("content", help="Message body")
+    p_inbox = sub.add_parser("inbox", help="View inbox")
+    p_inbox.add_argument("--agent", required=True)
+    p_inbox.add_argument("--all", action="store_true")
+    p_inbox.add_argument("--no-mark-read", action="store_true")
+    p_inbox.add_argument("--limit", type=int, default=DEFAULT_INBOX_LIMIT)
 
-    # inbox
-    p_inbox = subparsers.add_parser("inbox", help="View messages in an agent's inbox")
-    p_inbox.add_argument("--agent", required=True, help="Agent ID to check")
-    p_inbox.add_argument("--all", action="store_true", help="Include already read messages")
-    p_inbox.add_argument("--no-mark-read", action="store_true", help="Do not mark messages as read")
-    p_inbox.add_argument("--limit", type=int, default=10, help="Max messages to fetch")
+    p_ack = sub.add_parser("ack", help="Acknowledge messages")
+    p_ack.add_argument("--agent", required=True)
+    p_ack.add_argument("message_ids", nargs="+")
 
-    # history
-    p_hist = subparsers.add_parser("history", help="View conversation history between two agents")
-    p_hist.add_argument("agent_a", help="First agent ID")
-    p_hist.add_argument("agent_b", help="Second agent ID")
-    p_hist.add_argument("--limit", type=int, default=20, help="Max history messages")
+    p_hist = sub.add_parser("history", help="Dialogue history")
+    p_hist.add_argument("agent_a")
+    p_hist.add_argument("agent_b")
+    p_hist.add_argument("--limit", type=int, default=20)
 
-    # agents
-    subparsers.add_parser("agents", help="List registered agents on the bus")
+    sub.add_parser("agents", help="List agents")
 
-    # register
-    p_reg = subparsers.add_parser("register", help="Register or update an agent")
-    p_reg.add_argument("agent_id", help="Agent ID")
-    p_reg.add_argument("--framework", default="generic", help="Agent framework (antigravity, claude-code, dsh, codex)")
-    p_reg.add_argument("--doorbell-type", default="file", help="Doorbell type (file, socket, signal)")
-    p_reg.add_argument("--doorbell-target", help="Doorbell target file/port")
+    p_reg = sub.add_parser("register", help="Register an agent")
+    p_reg.add_argument("agent_id")
+    p_reg.add_argument("--framework", default="generic")
+    p_reg.add_argument("--doorbell-type", default="file")
+    p_reg.add_argument("--doorbell-target", default=None)
+    p_reg.add_argument("--name", default="", help="Human-readable display name")
+    p_reg.add_argument("--role", default="", help="Team role (author/reviewer/tester/...)")
 
-    # listen
-    p_lis = subparsers.add_parser("listen", help="Block until a doorbell rings for an agent")
-    p_lis.add_argument("--agent", required=True, help="Agent ID to listen for")
-    p_lis.add_argument("--timeout", type=float, default=600.0, help="Timeout in seconds")
+    p_hb = sub.add_parser("heartbeat", help="Refresh liveness")
+    p_hb.add_argument("--agent", required=True)
+
+    p_tok = sub.add_parser("token", help="Inspect or rotate an agent token")
+    p_tok.add_argument("--agent", required=True)
+    p_tok.add_argument("--rotate", action="store_true")
+
+    p_ident = sub.add_parser("identity", help="Manage stable agent identities")
+    ident_sub = p_ident.add_subparsers(dest="identity_command")
+    p_iset = ident_sub.add_parser("set", help="Create or update a stable identity")
+    p_iset.add_argument("agent_id")
+    p_iset.add_argument("--name", default="")
+    p_iset.add_argument("--role", default="")
+    p_iset.add_argument("--framework", default="")
+    p_iset.add_argument(
+        "--scope", choices=["none", "workspace", "global"], default="none"
+    )
+    p_iset.add_argument("--workspace", default="")
+    ident_sub.add_parser("list", help="List configured identities")
+    p_ishow = ident_sub.add_parser("show", help="Show the identity resolved here")
+    p_ishow.add_argument("--harness", default="generic")
+    p_ishow.add_argument("--session-id", default="")
+    p_ishow.add_argument("--workspace", default="")
+    p_iuse = ident_sub.add_parser("use", help="Bind a workspace to an identity")
+    p_iuse.add_argument("agent_id")
+    p_iuse.add_argument("--workspace", default="")
+
+    p_iclaim = ident_sub.add_parser(
+        "claim", help="Confirm an identity for one session (per conversation)"
+    )
+    p_iclaim.add_argument("agent_id", nargs="?", default="")
+    p_iclaim.add_argument("--session-id", default="")
+    p_iclaim.add_argument("--harness", default="")
+    p_iclaim.add_argument("--workspace", default="")
+    p_iclaim.add_argument("--role", default="")
+    p_iclaim.add_argument("--name", default="")
+    p_iclaim.add_argument("--framework", default="")
+    p_iclaim.add_argument(
+        "--remember", choices=["none", "workspace", "global"], default="none"
+    )
+    ident_sub.add_parser("claims", help="List per-session identity claims")
+    p_unclaim = ident_sub.add_parser("unclaim", help="Remove per-session identity claims")
+    p_unclaim.add_argument("session_ids", nargs="+")
+    ident_sub.add_parser("icons", help="List preset icons")
+
+    p_hooks = sub.add_parser("hooks", help="Show or install lifecycle hooks")
+    hooks_sub = p_hooks.add_subparsers(dest="hooks_command")
+    p_hshow = hooks_sub.add_parser("show", help="Print the hook JSON")
+    p_hshow.add_argument("--harness", choices=["claude", "antigravity"], default="claude")
+    p_hinst = hooks_sub.add_parser("install", help="Merge the hook into harness config")
+    p_hinst.add_argument("--harness", choices=["claude", "antigravity"], default="claude")
+
+    p_role = sub.add_parser("role", help="Manage the registered role registry")
+    role_sub = p_role.add_subparsers(dest="role_command")
+    role_sub.add_parser("list", help="List registered roles")
+    p_radd = role_sub.add_parser("add", help="Register a new role (icon required)")
+    p_radd.add_argument("role_id")
+    p_radd.add_argument("--icon", default="")
+    p_radd.add_argument("--name", default="")
+    p_radd.add_argument("--description", default="")
+    p_rupd = role_sub.add_parser("update", help="Change a role's icon/name/description")
+    p_rupd.add_argument("role_id")
+    p_rupd.add_argument("--icon", default="")
+    p_rupd.add_argument("--name", default="")
+    p_rupd.add_argument("--description", default="")
+    p_rrm = role_sub.add_parser("remove", help="Remove a custom role")
+    p_rrm.add_argument("role_id")
+
+    p_who = sub.add_parser("whoami", help="Show this session's effective identity")
+    p_who.add_argument("--harness", default="")
+    p_who.add_argument("--session-id", default="")
+    p_who.add_argument("--workspace", default="")
+
+    sub.add_parser("platform", help="Show platform capabilities")
+    sub.add_parser("stats", help="Show bus statistics")
+
+    p_listen = sub.add_parser("listen", help="Block until a message arrives")
+    p_listen.add_argument("--agent", required=True)
+    p_listen.add_argument("--timeout", type=float, default=600.0)
 
     args = parser.parse_args()
     db = Database()
     doorbells = DoorbellManager()
 
-    if args.command == "send":
-        cmd_send(args, db, doorbells)
-    elif args.command == "inbox":
-        cmd_inbox(args, db)
-    elif args.command == "history":
-        cmd_history(args, db)
-    elif args.command == "agents":
-        cmd_agents(args, db)
-    elif args.command == "register":
-        cmd_register(args, db)
-    elif args.command == "listen":
-        cmd_listen(args, db)
-    else:
+    handlers = {
+        "send": lambda: cmd_send(args, db, doorbells),
+        "inbox": lambda: cmd_inbox(args, db),
+        "ack": lambda: cmd_ack(args, db),
+        "history": lambda: cmd_history(args, db),
+        "agents": lambda: cmd_agents(args, db),
+        "register": lambda: cmd_register(args, db),
+        "heartbeat": lambda: cmd_heartbeat(args, db),
+        "token": lambda: cmd_token(args, db),
+        "identity": lambda: _cmd_identity(args, db),
+        "hooks": lambda: _cmd_hooks(args, db),
+        "role": lambda: _cmd_role(args, db),
+        "whoami": lambda: cmd_whoami(args, db),
+        "platform": lambda: cmd_platform(args, db),
+        "stats": lambda: cmd_stats(args, db),
+        "listen": lambda: cmd_listen(args, db),
+    }
+    if not args.command:
         parser.print_help()
+        return
+    sys.exit(handlers[args.command]())
 
 
 if __name__ == "__main__":

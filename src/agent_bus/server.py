@@ -1,30 +1,45 @@
 #!/usr/bin/env python3
-"""
-Universal Multi-Agent Communication Bus MCP Server
-Implements Model Context Protocol (MCP) JSON-RPC 2.0 over stdio.
+"""Universal Multi-Agent Communication Bus — MCP server (v2).
+
+Implements MCP JSON-RPC 2.0 over stdio. Every tool result is evidence-based:
+``bus_send`` reports whether the doorbell actually accepted the message and
+whether a live runtime was woken, instead of assuming success.
 """
 
-import sys
+from __future__ import annotations
+
+import json
 import os
 import re
+import sys
 import time
-import json
-from typing import Dict, Any, Optional
 from pathlib import Path
+from typing import Any, Dict, List, Optional
 
-# Ensure package is importable when executed directly
-current_dir = Path(__file__).resolve().parent
-src_dir = current_dir.parent
-if str(src_dir) not in sys.path:
-    sys.path.insert(0, str(src_dir))
+# Ensure the package is importable when executed directly.
+_current_dir = Path(__file__).resolve().parent
+_src_dir = _current_dir.parent
+if str(_src_dir) not in sys.path:
+    sys.path.insert(0, str(_src_dir))
 
-from agent_bus.db import Database
-from agent_bus.doorbells import DoorbellManager
-
-
-# Claude Code sessions were historically all registered under this single id.
-# It is kept as an alias so peers that predate per-session ids still connect.
-LEGACY_CLAUDE_AGENT_ID = "coordinator"
+from agent_bus.constants import (  # noqa: E402
+    DEFAULT_AGENT_TTL_SECONDS,
+    DEFAULT_INBOX_LIMIT,
+    DEFAULT_MAX_CONTENT_BYTES,
+    DEFAULT_WAIT_SECONDS,
+    MAX_INBOX_LIMIT,
+    MAX_WAIT_SECONDS,
+    SERVER_VERSION,
+    TRUST_POLICY_OPEN,
+    TRUST_POLICY_VERIFIED_ONLY,
+    TRUST_UNVERIFIED,
+    TRUST_VERIFIED,
+)
+from agent_bus import identity, procmap  # noqa: E402
+from agent_bus.db import Database  # noqa: E402
+from agent_bus.doorbells import DoorbellManager  # noqa: E402
+from agent_bus.platform_info import capabilities  # noqa: E402
+from agent_bus.security import load_token, save_token  # noqa: E402
 
 
 class MCPServer:
@@ -32,407 +47,768 @@ class MCPServer:
         self.db = db or Database()
         self.doorbells = DoorbellManager()
         self.current_agent_id = "anonymous"
+        self.current_framework = "generic"
+        self.current_session_id = "unknown"
+        self.current_doorbell_type = "file"
+        self.current_doorbell_target = ""
+        self.current_token: Optional[str] = None
+        self.current_identity: Optional[identity.Identity] = None
+        self.current_suggestion = ""
         self._auto_register()
 
+    # ------------------------------------------------------------- identity
     @staticmethod
     def _project_slug(max_len: int = 12) -> str:
-        """Short, readable project hint used when building Claude session ids."""
         raw = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
-        name = os.path.basename(str(raw).rstrip("/")) or ""
+        name = Path(str(raw).rstrip("/\\")).name or ""
         name = re.sub(r"[^A-Za-z0-9]+", "-", name).strip("-").lower()
         if not name or len(name) <= max_len:
             return name
-        # Truncate on a segment boundary so the hint stays a whole word.
         slug = ""
         for part in name.split("-"):
-            candidate = f"{slug}-{part}" if slug else part
+            candidate = ("%s-%s" % (slug, part)) if slug else part
             if len(candidate) > max_len:
                 break
             slug = candidate
         return slug or name[:max_len]
 
     @classmethod
-    def _claude_session_agent_id(cls) -> str:
-        """Unique, session-stable id for a Claude Code session.
+    def _short_fingerprint(cls, *candidates: str) -> str:
+        for value in candidates:
+            value = (value or "").strip()
+            if value:
+                cleaned = re.sub(r"[^A-Za-z0-9]", "", value)
+                if cleaned:
+                    return cleaned[:8]
+        return "%x" % os.getpid()
 
-        Every session exports CLAUDE_CODE_SESSION_ID. Keying on it keeps
-        concurrent sessions addressable; the previous hard-coded id made them
-        all overwrite the same primary key.
-        """
+    @classmethod
+    def _claude_agent_id(cls) -> str:
         session_id = (os.environ.get("CLAUDE_CODE_SESSION_ID") or "").strip()
         fingerprint = session_id.split("-", 1)[0][:8] if session_id else ""
         if not fingerprint:
-            fingerprint = f"{os.getpid():x}"
+            fingerprint = "%x" % os.getpid()
         slug = cls._project_slug()
-        return f"claude-{slug}-{fingerprint}" if slug else f"claude-{fingerprint}"
+        return ("claude-%s-%s" % (slug, fingerprint)) if slug else ("claude-%s" % fingerprint)
 
     @staticmethod
     def _claude_doorbell_target(sock: str) -> str:
-        return json.dumps({
-            "socket": sock,
-            "token": os.environ.get("CLAUDE_CODE_MESSAGING_TOKEN") or ""
-        })
+        return json.dumps(
+            {
+                "socket": sock,
+                "token": os.environ.get("CLAUDE_CODE_MESSAGING_TOKEN") or "",
+            }
+        )
 
-    def _auto_register(self):
-        """Auto-detect host agent runtime environment and bind doorbell/identity."""
+    def _register_identity(
+        self,
+        identity_obj: "identity.Identity",
+        session_id: str,
+        harness: str,
+        doorbell_type: str,
+        doorbell_target: str,
+    ) -> None:
+        self.current_agent_id = identity_obj.agent_id
+        self.current_framework = harness
+        self.current_session_id = session_id
+        self.current_doorbell_type = doorbell_type
+        self.current_doorbell_target = doorbell_target
+        self.current_identity = identity_obj
+
+        # The stable identity lives in `agents`; the live endpoint in `sessions`.
+        self.db.register_agent(
+            agent_id=identity_obj.agent_id,
+            framework=harness,
+            doorbell_type=doorbell_type,
+            doorbell_target=doorbell_target,
+            trust_level=TRUST_VERIFIED,
+            capabilities=["send", "inbox", "ack", "history"],
+            display_name=identity_obj.display_name or None,
+            role=identity_obj.role or None,
+            ephemeral=identity_obj.ephemeral,
+        )
+        self.db.register_session(
+            session_id=session_id,
+            agent_id=identity_obj.agent_id,
+            harness=harness,
+            doorbell_type=doorbell_type,
+            doorbell_target=doorbell_target,
+        )
+
+        token = load_token(identity_obj.agent_id)
+        if not token or not self.db.verify_sender(identity_obj.agent_id, token):
+            token = self.db.rotate_token(identity_obj.agent_id)
+            if token:
+                save_token(identity_obj.agent_id, token)
+        self.current_token = token
+
+    def _session_id(self, harness: str) -> str:
+        if harness == "claude-code":
+            return os.environ.get("CLAUDE_CODE_SESSION_ID") or "claude-%x" % os.getpid()
+        if harness == "dsh":
+            return os.environ.get("DSH_SESSION_ID") or "dsh-%x" % os.getpid()
+        if harness == "antigravity":
+            return (
+                procmap.lookup()
+                or os.environ.get("AGY_SESSION_ID")
+                or os.environ.get("SUPERCONDUCTOR_TERMINAL_ID")
+                or "antigravity-%x" % os.getpid()
+            )
+        if harness == "codex":
+            return os.environ.get("CODEX_SESSION_ID") or "codex-%x" % os.getpid()
+        if harness == "cursor":
+            return os.environ.get("CURSOR_SESSION_ID") or "cursor-%x" % os.getpid()
+        return "generic-%x" % os.getpid()
+
+    def _sync_session(self) -> None:
+        """Antigravity: adopt the real conversation id once hook/status line recorded it."""
+        if self.current_framework != "antigravity":
+            return
+        sid = procmap.lookup()
+        if sid and sid != self.current_session_id:
+            self._auto_register()
+
+    def _auto_register(self) -> None:
         try:
             cc_sock = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET")
-            cc_sock_live = bool(cc_sock) and os.path.exists(cc_sock)
+            cc_live = bool(cc_sock) and os.path.exists(str(cc_sock))
+            explicit_fw = (os.environ.get("AGENT_BUS_FRAMEWORK") or "").strip().lower()
 
-            # 0. Explicit Environment Override
-            agent_id = os.environ.get("AGENT_BUS_AGENT_ID")
-            framework = os.environ.get("AGENT_BUS_FRAMEWORK")
-            if agent_id:
-                self.current_agent_id = agent_id
-                fw = (framework or "").lower()
-                if cc_sock_live and "dsh" not in fw and "antigravity" not in fw:
-                    # Claude Code: keep the native UDS doorbell. Degrading to a
-                    # "file" doorbell produces a .bell path, which the Claude
-                    # doorbell resolves against the *sender's* environment and
-                    # would deliver the wakeup to the wrong session.
-                    self.db.register_agent(
-                        agent_id=agent_id,
-                        framework=framework or "claude-code",
-                        doorbell_type="claude",
-                        doorbell_target=self._claude_doorbell_target(cc_sock)
-                    )
-                    return
-                bell_path = Path.home() / ".agent-bus" / "doorbells" / f"{agent_id}.bell"
-                self.db.register_agent(
-                    agent_id=agent_id,
-                    framework=framework or "custom",
-                    doorbell_type="dsh" if "dsh" in (framework or "") else "file",
-                    doorbell_target=str(bell_path)
-                )
-                return
+            if explicit_fw:
+                harness = explicit_fw
+            elif cc_live:
+                harness = "claude-code"
+            elif any(k in os.environ for k in ("DSH_HOME", "DSH_TUI_PERSONA", "DSH_PROFILE")):
+                harness = "dsh"
+            elif (
+                "ANTIGRAVITY" in os.environ
+                or any(k.startswith("ANTIGRAVITY_") for k in os.environ)
+                or any(k.startswith("SUPERCONDUCTOR_") for k in os.environ)
+                or "AGY_SESSION_ID" in os.environ
+                or procmap.harness_pid() is not None
+            ):
+                harness = "antigravity"
+            elif "CODEX_HOME" in os.environ or "CODEX_SESSION_ID" in os.environ:
+                harness = "codex"
+            elif "CURSOR_SESSION_ID" in os.environ:
+                harness = "cursor"
+            else:
+                harness = "generic"
 
-            # 1. Claude Code Detection (UDS Socket + Token)
-            if cc_sock_live:
-                agent_id = self._claude_session_agent_id()
-                self.current_agent_id = agent_id
-                target = self._claude_doorbell_target(cc_sock)
-                self.db.register_agent(
-                    agent_id=agent_id,
-                    framework="claude-code",
-                    doorbell_type="claude",
-                    doorbell_target=target
+            session_id = self._session_id(harness)
+            configured = identity.resolve(harness, session_id, os.getcwd())
+            self.current_suggestion = (
+                configured.agent_id if configured.stable else ""
+            )
+            claimed = self.db.get_claim(session_id)
+            identity_obj = identity.resolve_claimed(
+                harness,
+                session_id,
+                os.getcwd(),
+                claimed_agent_id=claimed,
+                role_lookup=self.db.get_role,
+            )
+            if self._identity_policy() == "required":
+                identity_obj = identity.enforce_registered(
+                    identity_obj,
+                    self.db.get_role(identity_obj.agent_id),
+                    harness,
+                    session_id,
+                    os.getcwd(),
                 )
-                # Legacy alias, so peers that still address Claude sessions as
-                # "coordinator" keep reaching a live session.
-                if agent_id != LEGACY_CLAUDE_AGENT_ID:
-                    self.db.register_agent(
-                        agent_id=LEGACY_CLAUDE_AGENT_ID,
-                        framework="claude-code",
-                        doorbell_type="claude",
-                        doorbell_target=target
-                    )
-                return
 
-            # 2. DeepSeek Harness (DSH) Detection
-            if "DSH_HOME" in os.environ or "DSH_TUI_PERSONA" in os.environ or "DSH_PROFILE" in os.environ:
-                self.current_agent_id = "deepseek-coder"
-                bell_path = Path.home() / ".agent-bus" / "doorbells" / "deepseek-coder.bell"
-                self.db.register_agent(
-                    agent_id="deepseek-coder",
-                    framework="dsh",
-                    doorbell_type="dsh",
-                    doorbell_target=str(bell_path)
+            if harness == "claude-code" and cc_live:
+                doorbell_type = "claude"
+                doorbell_target = self._claude_doorbell_target(str(cc_sock))
+            else:
+                doorbell_type = harness if harness in (
+                    "antigravity",
+                    "dsh",
+                    "codex",
+                    "cursor",
+                ) else "file"
+                doorbell_target = str(
+                    Path.home()
+                    / ".agent-bus"
+                    / "doorbells"
+                    / ("%s.bell" % identity_obj.agent_id)
                 )
-                return
 
-            # 3. Antigravity Detection
-            sc_custom = Path.home() / ".superconductor" / "hooks" / "antigravity-customization"
-            if "ANTIGRAVITY" in os.environ or sc_custom.exists():
-                cwd = str(Path.cwd())
-                term_id = os.environ.get("SUPERCONDUCTOR_TERMINAL_ID", "")
-                if "lighter-live-trader" in cwd or term_id == "f988ef97-ee32-43fa-924c-73a9b737e537":
-                    self.current_agent_id = "antigravity-live"
-                else:
-                    self.current_agent_id = "antigravity-lead"
-                bell_path = Path.home() / ".agent-bus" / "doorbells" / f"{self.current_agent_id}.bell"
-                self.db.register_agent(
-                    agent_id=self.current_agent_id,
-                    framework="antigravity",
-                    doorbell_type="file",
-                    doorbell_target=str(bell_path)
-                )
+            self._register_identity(
+                identity_obj, session_id, harness, doorbell_type, doorbell_target
+            )
         except Exception:
-            pass
+            # Never let identity detection take the MCP server down.
+            self.current_agent_id = "anonymous"
+            self.current_framework = "generic"
+            self.current_session_id = "unknown"
+            self.current_identity = None
 
-    def get_tools_schema(self) -> list:
+    # --------------------------------------------------------------- policy
+    @staticmethod
+    def _identity_policy() -> str:
+        return (os.environ.get("AGENT_BUS_IDENTITY_POLICY") or "required").strip().lower()
+
+    def _identity_is_stable(self) -> bool:
+        return bool(self.current_identity and self.current_identity.stable)
+
+    def _identity_allowed(self) -> bool:
+        return self._identity_is_stable() or self._identity_policy() != "required"
+
+    def _identity_required_error(self) -> Dict[str, Any]:
+        suggestion = self.current_suggestion
+        target = suggestion or "reviewer"
+        return {
+            "error": (
+                "This conversation has no confirmed identity; cross-agent "
+                "messaging is blocked until the user assigns a role."
+            ),
+            "code": "identity_required",
+            "current_agent_id": self.current_agent_id,
+            "session_id": self.current_session_id,
+            "ephemeral": True,
+            "suggested_agent_id": suggestion,
+            "unregistered_role": (
+                (self.current_identity.metadata or {}).get("unregistered_role", "")
+                if self.current_identity
+                else ""
+            ),
+            "available_roles": [r["role_id"] for r in self.db.list_roles()],
+            "hint": (
+                "Call bus_set_identity(agent_id='%s', role='%s'), or run: "
+                "agent-bus identity claim %s --session-id %s"
+                % (target, target, target, self.current_session_id)
+            ),
+            "tools": ["bus_set_identity"],
+        }
+
+    def _require_identity(self, explicit_agent: str = "") -> Optional[Dict[str, Any]]:
+        """Gate send/receive. An explicitly named agent counts as an identity."""
+        if explicit_agent or self._identity_allowed():
+            return None
+        return self._identity_required_error()
+
+    # --------------------------------------------------------------- schema
+    def get_tools_schema(self) -> List[Dict[str, Any]]:
         return [
             {
                 "name": "bus_send",
-                "description": "Send a message to another agent. Only 'to' and 'message' are required. The recipient is automatically woken up with message content injected directly into its active turn.",
+                "description": (
+                    "Send a message to another agent. Returns a real delivery "
+                    "receipt: whether the doorbell accepted it and whether a live "
+                    "runtime was woken. Use auth_token only when sending as an "
+                    "agent other than yourself."
+                ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "to": {
-                            "type": "string",
-                            "description": "Target agent ID (e.g. 'claude-lighter-live-69846469', 'deepseek-coder', 'antigravity-lead'). Claude Code sessions register a per-session id; 'coordinator' remains as a legacy alias pointing at the most recent Claude session."
-                        },
-                        "message": {
-                            "type": "string",
-                            "description": "Message content or instruction"
-                        },
-                        "content": {
-                            "type": "string",
-                            "description": "Alias for message"
-                        },
-                        "topic": {
-                            "type": "string",
-                            "description": "Optional short topic label (default: 'general')",
-                            "default": "general"
-                        },
-                        "from_agent": {
-                            "type": "string",
-                            "description": "Optional sender agent ID (auto-detected if omitted)"
-                        }
+                        "to": {"type": "string", "description": "Target agent ID"},
+                        "message": {"type": "string", "description": "Message body"},
+                        "content": {"type": "string", "description": "Alias for message"},
+                        "topic": {"type": "string", "default": "general"},
+                        "from_agent": {"type": "string", "description": "Sender ID (defaults to you)"},
+                        "auth_token": {"type": "string", "description": "Sender bearer token"},
+                        "idempotency_key": {"type": "string", "description": "Deduplication key"},
+                        "ttl": {"type": "number", "description": "Message TTL in seconds"},
+                        "conversation_id": {"type": "string"},
                     },
-                    "required": ["to"]
-                }
+                    "required": ["to"],
+                },
             },
             {
                 "name": "bus_inbox",
-                "description": "Fetch incoming messages for a specific agent from the persistent SQLite inbox. Supports optional blocking wait.",
+                "description": "Fetch incoming messages. Reading marks them read and acked.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "agent_name": {
-                            "type": "string",
-                            "description": "Your agent ID / mailbox name"
-                        },
-                        "unread_only": {
-                            "type": "boolean",
-                            "description": "Whether to return unread messages only",
-                            "default": True
-                        },
-                        "mark_read": {
-                            "type": "boolean",
-                            "description": "Whether to mark returned messages as read",
-                            "default": True
-                        },
-                        "limit": {
-                            "type": "integer",
-                            "description": "Maximum number of messages to return",
-                            "default": 10
-                        },
-                        "wait": {
-                            "type": "boolean",
-                            "description": "Whether to block waiting until at least one message arrives",
-                            "default": False
-                        },
-                        "timeout": {
-                            "type": "integer",
-                            "description": "Maximum wait time in seconds if wait is true (default 60)",
-                            "default": 60
-                        }
+                        "agent_name": {"type": "string"},
+                        "unread_only": {"type": "boolean", "default": True},
+                        "mark_read": {"type": "boolean", "default": True},
+                        "limit": {"type": "integer", "default": DEFAULT_INBOX_LIMIT},
+                        "wait": {"type": "boolean", "default": False},
+                        "timeout": {"type": "integer", "default": DEFAULT_WAIT_SECONDS},
                     },
-                    "required": ["agent_name"]
-                }
+                    "required": ["agent_name"],
+                },
             },
             {
                 "name": "bus_wait_message",
-                "description": "Long-poll and wait for an incoming message on the bus (up to 45s, safely below client timeout). Returns status 'received' or 'timeout'. Eliminates terminal polling.",
+                "description": "Long-poll for the next message (max 45s).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "agent_name": {
-                            "type": "string",
-                            "description": "Your agent ID to wait for"
-                        },
-                        "timeout": {
-                            "type": "integer",
-                            "description": "Maximum wait time in seconds (default 30, max 45 to protect client RPC timeout)",
-                            "default": 30
-                        },
-                        "mark_read": {
-                            "type": "boolean",
-                            "description": "Whether to mark the delivered messages as read",
-                            "default": True
-                        }
+                        "agent_name": {"type": "string"},
+                        "timeout": {"type": "integer", "default": DEFAULT_WAIT_SECONDS},
+                        "mark_read": {"type": "boolean", "default": True},
                     },
-                    "required": ["agent_name"]
-                }
+                    "required": ["agent_name"],
+                },
+            },
+            {
+                "name": "bus_ack",
+                "description": "Explicitly acknowledge one or more messages.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "agent_name": {"type": "string"},
+                        "message_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
+                    },
+                    "required": ["agent_name", "message_ids"],
+                },
             },
             {
                 "name": "bus_history",
-                "description": "Query chronological dialogue history between two agents from SQLite storage.",
+                "description": "Chronological dialogue between two agents.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "agent_a": {
-                            "type": "string",
-                            "description": "First agent ID"
-                        },
-                        "agent_b": {
-                            "type": "string",
-                            "description": "Second agent ID"
-                        },
-                        "limit": {
-                            "type": "integer",
-                            "description": "Number of recent dialogue messages to return",
-                            "default": 20
-                        }
+                        "agent_a": {"type": "string"},
+                        "agent_b": {"type": "string"},
+                        "limit": {"type": "integer", "default": 20},
                     },
-                    "required": ["agent_a", "agent_b"]
-                }
+                    "required": ["agent_a", "agent_b"],
+                },
             },
             {
                 "name": "bus_list_agents",
-                "description": "List all active registered agents and their statuses on the universal communication bus.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {}
-                }
+                "description": "List agents with computed liveness (active/stale/disabled).",
+                "inputSchema": {"type": "object", "properties": {}},
             },
             {
                 "name": "bus_register",
-                "description": "Register or update an agent's identity and doorbell configuration on the bus.",
+                "description": "Register or update an agent. Returns a bearer token once.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "agent_id": {"type": "string"},
+                        "framework": {"type": "string", "default": "generic"},
+                        "doorbell_type": {"type": "string", "default": "file"},
+                        "doorbell_target": {"type": "string"},
+                        "display_name": {"type": "string"},
+                        "role": {"type": "string"},
+                    },
+                    "required": ["agent_id"],
+                },
+            },
+            {
+                "name": "bus_list_roles",
+                "description": (
+                    "List the roles registered in the platform. An identity may "
+                    "only be one of these; new roles are added by a human with "
+                    "`agent-bus role add`."
+                ),
+                "inputSchema": {"type": "object", "properties": {}},
+            },
+            {
+                "name": "bus_set_identity",
+                "description": (
+                    "Assign a stable agent identity (team role) for this session "
+                    "and persist it. Required before messaging unless the policy "
+                    "is set to optional."
+                ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "agent_id": {
                             "type": "string",
-                            "description": "Agent name/ID to register"
+                            "description": "Stable role id, e.g. reviewer",
                         },
-                        "framework": {
+                        "role": {"type": "string", "description": "author/reviewer/tester/..."},
+                        "display_name": {"type": "string"},
+                        "framework": {"type": "string"},
+                        "scope": {
                             "type": "string",
-                            "description": "Framework name (e.g. 'antigravity', 'claude-code', 'dsh', 'codex')",
-                            "default": "generic"
+                            "enum": ["session", "workspace", "global"],
+                            "default": "workspace",
                         },
-                        "doorbell_type": {
-                            "type": "string",
-                            "description": "Doorbell mechanism ('file', 'claude', 'socket', 'signal')",
-                            "default": "file"
-                        },
-                        "doorbell_target": {
-                            "type": "string",
-                            "description": "Target file, socket or port for the doorbell"
-                        }
+                        "workspace": {"type": "string"},
                     },
-                    "required": ["agent_id"]
-                }
-            }
+                    "required": ["agent_id"],
+                },
+            },
+            {
+                "name": "bus_heartbeat",
+                "description": "Refresh an agent's liveness timestamp.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"agent_name": {"type": "string"}},
+                    "required": ["agent_name"],
+                },
+            },
+            {
+                "name": "bus_whoami",
+                "description": "Show this session's agent identity and delivery channel.",
+                "inputSchema": {"type": "object", "properties": {}},
+            },
+            {
+                "name": "bus_stats",
+                "description": "Bus statistics and platform capabilities.",
+                "inputSchema": {"type": "object", "properties": {}},
+            },
         ]
 
-    def handle_tool_call(self, name: str, args: dict) -> dict:
-        if name == "bus_send":
-            to_agent = args.get("to")
-            # If both content and message are provided, pick the longer one (prevents title overwriting body)
-            c_cands = [c for c in [args.get("content"), args.get("message"), args.get("text")] if c and isinstance(c, str)]
-            content = max(c_cands, key=len) if c_cands else None
-            topic = args.get("topic", "general")
-            from_agent = args.get("from_agent") or getattr(self, "current_agent_id", "anonymous")
-            conversation_id = args.get("conversation_id", "")
+    # ---------------------------------------------------------------- tools
+    @staticmethod
+    def _pick_content(args: Dict[str, Any]) -> Optional[str]:
+        candidates = [
+            value
+            for value in (args.get("content"), args.get("message"), args.get("text"))
+            if isinstance(value, str) and value
+        ]
+        return max(candidates, key=len) if candidates else None
 
-            if not to_agent or not content:
-                return {"error": "Missing 'to' or 'message'"}
+    @staticmethod
+    def _max_content_bytes() -> int:
+        try:
+            return int(os.environ.get("AGENT_BUS_MAX_CONTENT_BYTES", DEFAULT_MAX_CONTENT_BYTES))
+        except ValueError:
+            return DEFAULT_MAX_CONTENT_BYTES
 
-            # 1. Save to DB
-            res = self.db.send_message(
-                from_agent=from_agent,
-                to_agent=to_agent,
-                content=content,
-                topic=topic,
-                conversation_id=conversation_id
-            )
+    def _trust_policy(self) -> str:
+        policy = (os.environ.get("AGENT_BUS_TRUST_POLICY") or TRUST_POLICY_OPEN).lower()
+        return policy if policy in (TRUST_POLICY_OPEN, TRUST_POLICY_VERIFIED_ONLY) else TRUST_POLICY_OPEN
 
-            # 2. Ring Doorbell with metadata
-            agent_info = self.db.get_agent(to_agent)
-            if not agent_info:
-                agent_info = {"agent_id": to_agent, "framework": "generic", "doorbell_type": "file"}
-            agent_info = dict(agent_info)
-            agent_info["from_agent"] = from_agent
-            agent_info["topic"] = topic
-            self.doorbells.ring(agent_info, content)
-            return res
+    def _tool_bus_send(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        self.db.expire_messages()
 
-        elif name == "bus_inbox":
-            agent_name = args.get("agent_name") or getattr(self, "current_agent_id", "")
-            unread_only = args.get("unread_only", True)
-            mark_read = args.get("mark_read", True)
-            limit = int(args.get("limit", 10))
-            wait = bool(args.get("wait", False))
-            timeout = min(max(1, int(args.get("timeout", 30))), 45)
+        to_agent = (args.get("to") or "").strip()
+        content = self._pick_content(args)
+        if not to_agent or not content:
+            return {"error": "Missing 'to' or 'message'"}
 
-            if not agent_name:
-                return {"error": "Missing 'agent_name'"}
+        if len(content.encode("utf-8")) > self._max_content_bytes():
+            return {
+                "error": "Message exceeds %d bytes" % self._max_content_bytes(),
+                "code": "message_too_large",
+            }
 
-            if not wait:
-                msgs = self.db.fetch_inbox(
-                    agent_name=agent_name,
-                    unread_only=unread_only,
-                    mark_read=mark_read,
-                    limit=limit
-                )
-                return {"messages": msgs, "count": len(msgs)}
+        explicit_from = (args.get("from_agent") or "").strip()
+        gate = self._require_identity(explicit_from)
+        if gate:
+            return gate
 
-            start_t = time.time()
-            while True:
-                msgs = self.db.fetch_inbox(
-                    agent_name=agent_name,
-                    unread_only=unread_only,
-                    mark_read=mark_read,
-                    limit=limit
-                )
-                if msgs or (time.time() - start_t >= timeout):
-                    return {"messages": msgs, "count": len(msgs)}
-                time.sleep(0.2)
+        from_agent = (explicit_from or self.current_agent_id).strip()
+        if from_agent == self.current_agent_id:
+            token = self.current_token
+        else:
+            token = args.get("auth_token") or os.environ.get("AGENT_BUS_TOKEN")
 
-        elif name == "bus_wait_message":
-            agent_name = args.get("agent_name") or getattr(self, "current_agent_id", "")
-            timeout = min(max(1, int(args.get("timeout", 30))), 45)
-            mark_read = bool(args.get("mark_read", True))
+        verified = bool(token) and self.db.verify_sender(from_agent, token)
+        if from_agent == self.current_agent_id and not verified:
+            # Token file may be missing after a restore; rotate once.
+            new = self.db.rotate_token(from_agent)
+            if new:
+                save_token(from_agent, new)
+                self.current_token = new
+                verified = True
 
-            if not agent_name:
-                return {"error": "Missing 'agent_name'"}
+        if self._trust_policy() == TRUST_POLICY_VERIFIED_ONLY and not verified:
+            return {
+                "error": "Sender is not authenticated and trust policy is verified_only",
+                "code": "unverified_sender",
+            }
 
-            start_t = time.time()
-            while time.time() - start_t < timeout:
-                msgs = self.db.fetch_inbox(
-                    agent_name=agent_name,
-                    unread_only=True,
-                    mark_read=mark_read,
-                    limit=10
-                )
-                if msgs:
-                    return {"status": "received", "messages": msgs, "count": len(msgs)}
-                time.sleep(0.2)
+        resolved_to, agent_info = self.db.resolve_recipient(to_agent)
+        endpoint = self.db.resolve_endpoint(resolved_to)
+        topic = args.get("topic") or "general"
+        ttl = args.get("ttl")
+        try:
+            ttl_value = float(ttl) if ttl is not None else None
+        except (TypeError, ValueError):
+            ttl_value = None
 
-            return {"status": "timeout", "messages": [], "count": 0}
+        result = self.db.send_message(
+            from_agent=from_agent,
+            to_agent=resolved_to,
+            content=content,
+            topic=topic,
+            conversation_id=args.get("conversation_id") or "",
+            ttl=ttl_value,
+            idempotency_key=args.get("idempotency_key"),
+            sender_verified=verified,
+            trust=TRUST_VERIFIED if verified else TRUST_UNVERIFIED,
+        )
 
-        elif name == "bus_history":
-            agent_a = args.get("agent_a")
-            agent_b = args.get("agent_b")
-            limit = int(args.get("limit", 20))
+        if result.get("idempotent"):
+            result["delivery"] = {"ok": True, "pushed": False, "method": "idempotent", "error": None}
+            result["resolved_to"] = resolved_to
+            return result
 
-            if not agent_a or not agent_b:
-                return {"error": "Missing 'agent_a' or 'agent_b'"}
+        info = dict(endpoint or agent_info or {
+            "agent_id": resolved_to,
+            "framework": "generic",
+            "doorbell_type": "file",
+            "doorbell_target": str(
+                Path.home() / ".agent-bus" / "doorbells" / ("%s.bell" % resolved_to)
+            ),
+        })
+        info["agent_id"] = resolved_to
+        info["framework"] = info.get("harness") or info.get("framework") or "generic"
+        info.update(
+            from_agent=from_agent,
+            topic=topic,
+            message_id=result["message_id"],
+            trust=result["trust"],
+            sender_verified=verified,
+        )
 
-            history = self.db.fetch_history(agent_a, agent_b, limit)
-            return {"dialogue": history, "count": len(history)}
+        delivery = self.doorbells.ring(info, content)
+        if delivery.ok:
+            self.db.mark_delivered(result["message_id"], delivery.method)
+            result["status"] = "delivered"
+        else:
+            self.db.mark_delivery_failed(result["message_id"], delivery.error or "unknown")
 
-        elif name == "bus_list_agents":
-            return {"agents": self.db.list_agents()}
+        result["delivery"] = delivery.as_dict()
+        result["resolved_to"] = resolved_to
+        result["session_id"] = (endpoint or {}).get("session_id")
+        if resolved_to != to_agent:
+            result["alias_resolved"] = True
+        return result
 
-        elif name == "bus_register":
-            agent_id = args.get("agent_id")
-            framework = args.get("framework", "generic")
-            doorbell_type = args.get("doorbell_type", "file")
-            doorbell_target = args.get("doorbell_target")
-            if not agent_id:
-                return {"error": "Missing 'agent_id'"}
-            return self.db.register_agent(
-                agent_id=agent_id,
-                framework=framework,
-                doorbell_type=doorbell_type,
-                doorbell_target=doorbell_target
-            )
+    def _tool_bus_inbox(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        self.db.expire_messages()
+        explicit = (args.get("agent_name") or "").strip()
+        gate = self._require_identity(explicit)
+        if gate:
+            return gate
+        agent_name = (explicit or self.current_agent_id).strip()
+        if not agent_name:
+            return {"error": "Missing 'agent_name'"}
 
-        return {"error": f"Unknown tool: {name}"}
+        unread_only = bool(args.get("unread_only", True))
+        mark_read = bool(args.get("mark_read", True))
+        limit = max(1, min(int(args.get("limit", DEFAULT_INBOX_LIMIT)), MAX_INBOX_LIMIT))
+        wait = bool(args.get("wait", False))
+        timeout = min(max(1, int(args.get("timeout", DEFAULT_WAIT_SECONDS))), MAX_WAIT_SECONDS)
 
-    def handle_request(self, req: dict) -> dict:
+        if not wait:
+            messages = self.db.fetch_inbox(agent_name, unread_only, mark_read, limit)
+            return {"messages": messages, "count": len(messages)}
+
+        start = time.time()
+        while True:
+            messages = self.db.fetch_inbox(agent_name, unread_only, mark_read, limit)
+            if messages or (time.time() - start) >= timeout:
+                return {"messages": messages, "count": len(messages)}
+            time.sleep(0.2)
+
+    def _tool_bus_wait(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        explicit = (args.get("agent_name") or "").strip()
+        gate = self._require_identity(explicit)
+        if gate:
+            return gate
+        agent_name = (explicit or self.current_agent_id).strip()
+        if not agent_name:
+            return {"error": "Missing 'agent_name'"}
+        timeout = min(max(1, int(args.get("timeout", DEFAULT_WAIT_SECONDS))), MAX_WAIT_SECONDS)
+        mark_read = bool(args.get("mark_read", True))
+
+        start = time.time()
+        while time.time() - start < timeout:
+            messages = self.db.fetch_inbox(agent_name, True, mark_read, DEFAULT_INBOX_LIMIT)
+            if messages:
+                return {"status": "received", "messages": messages, "count": len(messages)}
+            time.sleep(0.2)
+        return {"status": "timeout", "messages": [], "count": 0}
+
+    def _tool_bus_ack(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        explicit = (args.get("agent_name") or "").strip()
+        gate = self._require_identity(explicit)
+        if gate:
+            return gate
+        agent_name = (explicit or self.current_agent_id).strip()
+        message_ids = args.get("message_ids") or []
+        if isinstance(message_ids, str):
+            message_ids = [message_ids]
+        if not agent_name or not message_ids:
+            return {"error": "Missing 'agent_name' or 'message_ids'"}
+        return self.db.ack_message(agent_name, message_ids)
+
+    def _tool_bus_history(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        agent_a = args.get("agent_a")
+        agent_b = args.get("agent_b")
+        if not agent_a or not agent_b:
+            return {"error": "Missing 'agent_a' or 'agent_b'"}
+        history = self.db.fetch_history(agent_a, agent_b, int(args.get("limit", 20)))
+        return {"dialogue": history, "count": len(history)}
+
+    def _tool_bus_register(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        agent_id = (args.get("agent_id") or "").strip()
+        if not agent_id:
+            return {"error": "Missing 'agent_id'"}
+        result = self.db.register_agent(
+            agent_id=agent_id,
+            framework=args.get("framework", "generic"),
+            doorbell_type=args.get("doorbell_type", "file"),
+            doorbell_target=args.get("doorbell_target"),
+            issue_token=True,
+            display_name=args.get("display_name") or None,
+            role=args.get("role") or None,
+            ephemeral=False,
+        )
+        token = result.pop("token", None)
+        if token:
+            save_token(agent_id, token)
+            result["token"] = token
+            result["token_notice"] = "Store this token; it is shown only once."
+        return result
+
+    def _tool_bus_list_roles(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        roles = [
+            {
+                "role_id": r["role_id"],
+                "icon": r["icon"],
+                "description": r.get("description") or "",
+                "builtin": bool(r.get("builtin")),
+            }
+            for r in self.db.list_roles()
+        ]
+        return {"roles": roles, "count": len(roles)}
+
+    def _tool_bus_set_identity(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        agent_id = (args.get("agent_id") or "").strip()
+        if not agent_id:
+            return {"error": "Missing 'agent_id'"}
+
+        registered = self.db.get_role(agent_id)
+        if not registered:
+            return {
+                "error": "角色 '%s' 未在基盘注册，不能使用" % agent_id,
+                "code": "role_not_registered",
+                "available_roles": [
+                    {"role_id": r["role_id"], "icon": r["icon"]}
+                    for r in self.db.list_roles()
+                ],
+                "hint": (
+                    "只能选择已注册的角色。新增角色需要人类执行: "
+                    "agent-bus role add <id> --icon <emoji> --description <说明>"
+                ),
+            }
+
+        role = agent_id
+        display_name = (args.get("display_name") or registered.get("display_name") or "").strip()
+        framework = (args.get("framework") or self.current_framework or "generic").strip()
+        scope = (args.get("scope") or "session").strip().lower()
+        if scope not in ("session", "workspace", "global"):
+            return {"error": "scope must be session|workspace|global"}
+
+        # The user confirmed this role: bind it to this conversation only.
+        self.db.set_claim(self.current_session_id, agent_id)
+
+        # Persist the suggestion for future conversations (still requires
+        # confirmation; it never auto-claims a new session).
+        identity.set_identity(
+            agent_id, display_name, role, framework, ""
+        )
+        if scope == "workspace":
+            identity.use_in_workspace(agent_id, args.get("workspace") or os.getcwd())
+        elif scope == "global":
+            identity.set_default(agent_id)
+
+        new_identity = identity.Identity(
+            agent_id=agent_id,
+            display_name=display_name,
+            role=role,
+            framework=framework,
+            icon=registered.get("icon") or "",
+            ephemeral=False,
+            source=scope,
+        )
+        self._register_identity(
+            new_identity,
+            self.current_session_id,
+            self.current_framework,
+            self.current_doorbell_type,
+            self.current_doorbell_target,
+        )
+        result = self._tool_bus_whoami({})
+        result["scope"] = scope
+        closed = set(self.db.closed_claim_sessions())
+        others = [
+            claim["session_id"]
+            for claim in self.db.claims_for_agent(agent_id)
+            if claim["session_id"] != self.current_session_id
+            and claim["session_id"] not in closed
+        ]
+        if others:
+            result["warnings"] = [
+                "identity '%s' is also claimed by session(s): %s"
+                % (agent_id, ", ".join(others[:5]))
+            ]
+        return result
+
+    def _tool_bus_heartbeat(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        agent_name = (args.get("agent_name") or self.current_agent_id).strip()
+        if not agent_name:
+            return {"error": "Missing 'agent_name'"}
+        session_id = (
+            self.current_session_id if agent_name == self.current_agent_id else None
+        )
+        return {
+            "ok": self.db.heartbeat(agent_name, session_id),
+            "agent_id": agent_name,
+            "session_id": session_id,
+            "at": time.time(),
+        }
+
+    def _tool_bus_whoami(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        agent = self.db.get_agent(self.current_agent_id)
+        public = self.db.public_agent(agent, DEFAULT_AGENT_TTL_SECONDS) if agent else None
+        ident = self.current_identity
+        return {
+            "agent_id": self.current_agent_id,
+            "session_id": self.current_session_id,
+            "framework": self.current_framework,
+            "stable": bool(ident and ident.stable),
+            "source": ident.source if ident else "unknown",
+            "claimed": bool(self.db.get_claim(self.current_session_id)),
+            "suggested_agent_id": self.current_suggestion,
+            "role": ident.role if ident else "",
+            "display_name": ident.display_name if ident else "",
+            "icon": (ident.icon or identity.icon_for(ident.agent_id, ident.role)) if ident else "",
+            "identity_policy": self._identity_policy(),
+            "can_message": self._identity_allowed(),
+            "authenticated": bool(self.current_token),
+            "agent": public,
+            "endpoint": self.db.resolve_endpoint(self.current_agent_id),
+            "platform": capabilities(),
+        }
+
+    def _tool_bus_stats(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        return {"stats": self.db.stats(), "platform": capabilities()}
+
+    def handle_tool_call(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        handlers = {
+            "bus_send": self._tool_bus_send,
+            "bus_inbox": self._tool_bus_inbox,
+            "bus_wait_message": self._tool_bus_wait,
+            "bus_ack": self._tool_bus_ack,
+            "bus_history": self._tool_bus_history,
+            "bus_list_agents": lambda _args: {
+                "agents": self.db.list_agents(DEFAULT_AGENT_TTL_SECONDS)
+            },
+            "bus_register": self._tool_bus_register,
+            "bus_set_identity": self._tool_bus_set_identity,
+            "bus_list_roles": self._tool_bus_list_roles,
+            "bus_heartbeat": self._tool_bus_heartbeat,
+            "bus_whoami": self._tool_bus_whoami,
+            "bus_stats": self._tool_bus_stats,
+        }
+        handler = handlers.get(name)
+        if not handler:
+            return {"error": "Unknown tool: %s" % name}
+        self._sync_session()
+        try:
+            return handler(args or {})
+        except Exception as exc:  # surface a structured error, never crash the loop
+            return {"error": "%s: %s" % (type(exc).__name__, exc)}
+
+    # ------------------------------------------------------------- JSON-RPC
+    def handle_request(self, req: Dict[str, Any]) -> Dict[str, Any]:
         method = req.get("method")
         req_id = req.get("id")
 
@@ -441,64 +817,42 @@ class MCPServer:
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "protocolVersion": req.get("params", {}).get("protocolVersion", "2024-11-05"),
-                    "capabilities": {
-                        "tools": {}
-                    },
-                    "serverInfo": {
-                        "name": "agent-bus",
-                        "version": "1.1.0"
-                    }
-                }
+                    "protocolVersion": req.get("params", {}).get(
+                        "protocolVersion", "2024-11-05"
+                    ),
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "agent-bus", "version": SERVER_VERSION},
+                },
             }
-
-        elif method == "tools/list":
+        if method == "tools/list":
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {
-                    "tools": self.get_tools_schema()
-                }
+                "result": {"tools": self.get_tools_schema()},
             }
-
-        elif method == "tools/call":
+        if method == "tools/call":
             params = req.get("params", {})
-            tool_name = params.get("name")
-            args = params.get("arguments", {})
-
-            res = self.handle_tool_call(tool_name, args)
+            result = self.handle_tool_call(params.get("name"), params.get("arguments", {}))
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
                     "content": [
-                        {
-                            "type": "text",
-                            "text": json.dumps(res, ensure_ascii=False, indent=2)
-                        }
+                        {"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}
                     ],
-                    "isError": "error" in res
-                }
+                    "isError": "error" in result,
+                },
             }
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
-        elif method == "ping":
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {}
-            }
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": "Method not found: %s" % method},
+        }
 
-        else:
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {
-                    "code": -32601,
-                    "message": f"Method not found: {method}"
-                }
-            }
-
-    def run_stdio(self):
+    def run_stdio(self) -> None:
         sys.stderr.write("[agent-bus] Server listening on stdio.\n")
         sys.stderr.flush()
         for line in sys.stdin:
@@ -507,20 +861,23 @@ class MCPServer:
                 continue
             try:
                 req = json.loads(line)
-                if "id" not in req:
-                    # Ignore notifications gracefully
-                    continue
-                resp = self.handle_request(req)
-                sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            except ValueError as exc:
+                sys.stderr.write("[agent-bus] JSON error: %s\n" % exc)
+                sys.stderr.flush()
+                continue
+            if "id" not in req:
+                continue
+            try:
+                response = self.handle_request(req)
+                sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
                 sys.stdout.flush()
-            except Exception as e:
-                sys.stderr.write(f"[agent-bus] JSON error: {e}\n")
+            except Exception as exc:
+                sys.stderr.write("[agent-bus] handler error: %s\n" % exc)
                 sys.stderr.flush()
 
 
-def main():
-    server = MCPServer()
-    server.run_stdio()
+def main() -> None:
+    MCPServer().run_stdio()
 
 
 if __name__ == "__main__":

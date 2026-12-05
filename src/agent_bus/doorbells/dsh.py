@@ -1,81 +1,106 @@
-"""
-Doorbell driver for DeepSeek Harness (DSH).
-Supports native Unix domain socket prompt injection (~/.dsh-tui/inject/*.sock),
-file touch, and FIFO signaling.
+"""Doorbell driver for DeepSeek Harness (DSH).
+
+DSH exposes an injection socket through ``~/.dsh-tui/inject/servers.json``. We
+probe the most recent live server, then fall back to FIFO/file.
 """
 
-import os
+from __future__ import annotations
+
 import json
+import os
 import socket
 from pathlib import Path
-from typing import Dict, Any
+from typing import Any, Dict
+
+from ..platform_info import HAS_AF_UNIX, HAS_FIFO
+from ..security import fence_peer_message
+from .base import DoorbellResult
 from .file_touch import FileTouchDoorbell
 
 
 class DSHDoorbell(FileTouchDoorbell):
-    def ring(self, agent_info: Dict[str, Any], message_content: str) -> bool:
-        ok = super().ring(agent_info, message_content)
+    def ring(self, agent_info: Dict[str, Any], message_content: str) -> DoorbellResult:
+        base = super().ring(agent_info, message_content)
+        agent_id = str(agent_info.get("agent_id") or "deepseek-coder")
 
-        agent_id = agent_info.get("agent_id", "deepseek-coder")
-        from_agent = agent_info.get("from_agent", "another agent")
-        topic = agent_info.get("topic", "general")
+        payload = fence_peer_message(
+            from_agent=str(agent_info.get("from_agent") or "agent-bus"),
+            to_agent=agent_id,
+            topic=str(agent_info.get("topic") or "general"),
+            trust=str(agent_info.get("trust") or "unverified"),
+            verified=bool(agent_info.get("sender_verified")),
+            message_id=str(agent_info.get("message_id") or ""),
+            content=message_content,
+        )
 
-        # 1. Native DSH-TUI Socket Wakeup Channel
-        inject_servers_file = Path.home() / ".dsh-tui" / "inject" / "servers.json"
-        if inject_servers_file.exists():
-            try:
-                with open(inject_servers_file, "r", encoding="utf-8") as f:
-                    servers = json.load(f)
-                if isinstance(servers, list):
-                    # Sort by startedAt descending so most recent session is prioritized
-                    sorted_servers = sorted(servers, key=lambda x: x.get("startedAt", 0), reverse=True)
-                    delivered_any = False
-                    for server in sorted_servers:
-                        pid = server.get("pid")
-                        sock_p = server.get("socketPath")
-                        if pid and sock_p and Path(sock_p).exists():
-                            try:
-                                os.kill(pid, 0)  # probe if alive
-                            except OSError:
-                                continue
-
-                            try:
-                                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                                s.settimeout(2.0)
-                                s.connect(sock_p)
-                                prompt_text = (
-                                    f"【来自 {from_agent} 的消息】（主题: {topic}）\n\n"
-                                    f"{message_content}\n\n"
-                                    f"（提示：消息已直接注入当前上下文，无需调用 bus_inbox。完成后调用 bus_send(to='{from_agent}', message='...') 回复即可）"
-                                )
-                                s.sendall((json.dumps({"type": "prompt.append", "text": prompt_text}) + "\n").encode("utf-8"))
-                                s.sendall((json.dumps({"type": "command.execute", "command": "prompt.submit"}) + "\n").encode("utf-8"))
-                                s.close()
-                                delivered_any = True
-                            except Exception:
-                                pass
-                    if delivered_any:
-                        return True
-            except Exception:
-                pass
-
-        # 2. Check explicit or default FIFO candidates fallback
-        target = agent_info.get("doorbell_target", "")
-        fifo_candidates = []
-        if target:
-            fifo_candidates.append(Path(target))
-        fifo_candidates.append(Path.home() / ".agent-bus" / "doorbells" / f"{agent_id}.fifo")
-        fifo_candidates.append(Path.home() / ".superconductor" / "inbox" / "dsh.fifo")
-
-        for fifo_p in fifo_candidates:
-            if fifo_p.exists():
+        # 1. Native DSH injection socket.
+        if HAS_AF_UNIX:
+            servers_file = Path.home() / ".dsh-tui" / "inject" / "servers.json"
+            if servers_file.exists():
                 try:
-                    fd = os.open(str(fifo_p), os.O_WRONLY | os.O_NONBLOCK)
-                    with os.fdopen(fd, "w") as fifo:
-                        fifo.write("WAKE\n")
-                    return True
+                    servers = json.loads(servers_file.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    servers = []
+                if isinstance(servers, list):
+                    for server in sorted(
+                        servers, key=lambda s: s.get("startedAt", 0), reverse=True
+                    ):
+                        pid = server.get("pid")
+                        sock_path = server.get("socketPath")
+                        if not pid or not sock_path or not Path(sock_path).exists():
+                            continue
+                        try:
+                            os.kill(int(pid), 0)
+                        except OSError:
+                            continue
+                        try:
+                            conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                            conn.settimeout(2.0)
+                            conn.connect(sock_path)
+                            conn.sendall(
+                                (
+                                    json.dumps(
+                                        {"type": "prompt.append", "text": payload},
+                                        ensure_ascii=False,
+                                    )
+                                    + "\n"
+                                ).encode("utf-8")
+                            )
+                            conn.sendall(
+                                (
+                                    json.dumps(
+                                        {
+                                            "type": "command.execute",
+                                            "command": "prompt.submit",
+                                        }
+                                    )
+                                    + "\n"
+                                ).encode("utf-8")
+                            )
+                            conn.close()
+                            return DoorbellResult(ok=True, pushed=True, method="dsh-socket")
+                        except OSError:
+                            continue
+
+        # 2. FIFO fallback.
+        if HAS_FIFO:
+            for candidate in (
+                Path(str(agent_info.get("doorbell_target") or ""))
+                if agent_info.get("doorbell_target")
+                else None,
+                Path.home() / ".agent-bus" / "doorbells" / ("%s.fifo" % agent_id),
+                Path.home() / ".superconductor" / "inbox" / "dsh.fifo",
+            ):
+                if candidate is None or not candidate.exists():
+                    continue
+                try:
+                    fd = os.open(str(candidate), os.O_WRONLY | os.O_NONBLOCK)
+                    try:
+                        os.write(fd, b"WAKE\n")
+                    finally:
+                        os.close(fd)
+                    return DoorbellResult(ok=True, pushed=True, method="fifo")
                 except OSError:
-                    pass
+                    continue
 
-        return ok
-
+        return DoorbellResult(ok=base.ok, pushed=False, method="file")

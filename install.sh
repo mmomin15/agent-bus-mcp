@@ -1,134 +1,136 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # ==============================================================================
-# Universal Agent Bus MCP (agent-bus-mcp) One-Click Installer
-# Supports: Claude Code, OpenAI Codex, Antigravity (Gemini), DeepSeek Harness (DSH)
+# agent-bus-mcp v2 installer (Linux / macOS / WSL)
+#
+# Installs a self-contained copy under ~/.agent-bus/lib, registers the MCP
+# server with every harness it can find, and initializes the SQLite bus.
 # ==============================================================================
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PYTHON_BIN="$(which python3 || echo "/opt/homebrew/bin/python3")"
+BASE_DIR="${HOME}/.agent-bus"
+LIB_DIR="${BASE_DIR}/lib"
+PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || true)}"
 
-echo "========================================================"
-echo "🚀 Installing Universal Multi-Agent Communication Bus (agent-bus-mcp)"
-echo "========================================================"
-
-# 1. Ensure runtime directories
-BASE_DIR="$HOME/.agent-bus"
-mkdir -p "$BASE_DIR/doorbells" "$BASE_DIR/inbox" "$HOME/.local/bin"
-
-# 2. Deploy server script & sync
-SERVER_TARGET="$BASE_DIR/server.py"
-cp -f "$SCRIPT_DIR/src/agent_bus/server.py" "$SERVER_TARGET"
-chmod +x "$SERVER_TARGET"
-
-# 3. Deploy CLI script to ~/.local/bin/agent-bus
-CLI_TARGET="$HOME/.local/bin/agent-bus"
-cat << BIN_EOF > "$CLI_TARGET"
-#!/bin/bash
-exec "$PYTHON_BIN" "$SCRIPT_DIR/src/agent_bus/cli.py" "\$@"
-BIN_EOF
-chmod +x "$CLI_TARGET"
-echo "✅ Installed global CLI: $CLI_TARGET"
-
-if [ -d "$HOME/.superconductor/bin" ]; then
-  ln -sf "$CLI_TARGET" "$HOME/.superconductor/bin/agent-bus"
-  echo "✅ Linked CLI to Superconductor: $HOME/.superconductor/bin/agent-bus"
+if [ -z "${PYTHON_BIN}" ]; then
+  echo "❌ python3 not found on PATH" >&2
+  exit 1
 fi
 
-# 4. Configure Claude Code (~/.claude.json)
-CLAUDE_CONFIG="$HOME/.claude.json"
-if [ -f "$CLAUDE_CONFIG" ]; then
-  "$PYTHON_BIN" - << PY_EOF
-import json
-path = "$CLAUDE_CONFIG"
-try:
-    with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    if "mcpServers" not in data:
-        data["mcpServers"] = {}
-    data["mcpServers"]["agent-bus"] = {
-        "command": "$PYTHON_BIN",
-        "args": ["$SERVER_TARGET"],
-        "type": "stdio"
-    }
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-    print("✅ Configured Claude Code: ~/.claude.json")
-except Exception as e:
-    print(f"⚠️ Failed to update ~/.claude.json: {e}")
-PY_EOF
-fi
-
-# 5. Configure Antigravity (~/.gemini/config/mcp_config.json)
-ANTIGRAVITY_CONFIG="$HOME/.gemini/config/mcp_config.json"
-if [ -f "$ANTIGRAVITY_CONFIG" ]; then
-  "$PYTHON_BIN" - << PY_EOF
-import json
-path = "$ANTIGRAVITY_CONFIG"
-try:
-    with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    if "mcpServers" not in data:
-        data["mcpServers"] = {}
-    data["mcpServers"]["agent-bus"] = {
-        "command": "$PYTHON_BIN",
-        "args": ["$SERVER_TARGET"],
-        "type": "stdio"
-    }
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-    print("✅ Configured Antigravity: ~/.gemini/config/mcp_config.json")
-except Exception as e:
-    print(f"⚠️ Failed to update ~/.gemini/config/mcp_config.json: {e}")
-PY_EOF
-fi
-
-# 6. Configure Codex (~/.codex/config.json if present)
-CODEX_CONFIG="$HOME/.codex/config.json"
-if [ -f "$CODEX_CONFIG" ]; then
-  "$PYTHON_BIN" - << PY_EOF
-import json
-path = "$CODEX_CONFIG"
-try:
-    with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    if "mcpServers" not in data:
-        data["mcpServers"] = {}
-    data["mcpServers"]["agent-bus"] = {
-        "command": "$PYTHON_BIN",
-        "args": ["$SERVER_TARGET"],
-        "type": "stdio"
-    }
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-    print("✅ Configured OpenAI Codex: ~/.codex/config.json")
-except Exception as e:
-    print(f"⚠️ Failed to update ~/.codex/config.json: {e}")
-PY_EOF
-fi
-
-# 7. Configure DeepSeek Harness (DSH)
-DSH_DIR="$HOME/.dsh"
-if [ -d "$DSH_DIR" ]; then
-  mkdir -p "$DSH_DIR/doorbells"
-  ln -sf "$SCRIPT_DIR/scripts/dsh-doorbell.sh" "$HOME/.local/bin/dsh-doorbell"
-  echo "✅ Configured DeepSeek Harness: ~/.dsh/doorbells"
-fi
-
-# 8. Initialize SQLite Database
-"$PYTHON_BIN" -c "
+"${PYTHON_BIN}" - <<'PY'
 import sys
-sys.path.insert(0, '$SCRIPT_DIR/src')
+if sys.version_info < (3, 9):
+    sys.exit("agent-bus requires Python >= 3.9")
+PY
+
+echo "========================================================"
+echo "🚀 Installing agent-bus-mcp v2"
+echo "   python: ${PYTHON_BIN}"
+echo "   target: ${LIB_DIR}"
+echo "========================================================"
+
+# 1. Self-contained library copy.
+mkdir -p "${BASE_DIR}/doorbells" "${BASE_DIR}/inbox" "${BASE_DIR}/tokens" "${LIB_DIR}" "${HOME}/.local/bin"
+rm -rf "${LIB_DIR}/agent_bus"
+cp -R "${SCRIPT_DIR}/src/agent_bus" "${LIB_DIR}/agent_bus"
+
+# 1b. Status line helpers (Claude Code) and launcher (Antigravity).
+mkdir -p "${BASE_DIR}/bin"
+for f in agent-bus-hook.py agent-bus-statusline.py agent-bus-statusline.sh; do
+  if [ -f "${SCRIPT_DIR}/scripts/${f}" ]; then
+    cp "${SCRIPT_DIR}/scripts/${f}" "${BASE_DIR}/bin/${f}"
+    chmod +x "${BASE_DIR}/bin/${f}"
+  fi
+done
+
+# 1c. Skill (usage guidance) for harnesses that support skills.
+if [ -d "${SCRIPT_DIR}/skills/agent-bus" ]; then
+  for target in "${HOME}/.claude/skills" "${HOME}/.gemini/config/skills"; do
+    mkdir -p "${target}"
+    rm -rf "${target}/agent-bus"
+    cp -R "${SCRIPT_DIR}/skills/agent-bus" "${target}/agent-bus"
+    echo "✅ Skill: ${target}/agent-bus"
+  done
+fi
+
+# 2. Wrapper CLI.
+cat > "${HOME}/.local/bin/agent-bus" <<EOF
+#!/usr/bin/env bash
+export PYTHONPATH="${LIB_DIR}\${PYTHONPATH:+:\${PYTHONPATH}}"
+exec "${PYTHON_BIN}" -m agent_bus.cli "\$@"
+EOF
+chmod +x "${HOME}/.local/bin/agent-bus"
+echo "✅ CLI: ${HOME}/.local/bin/agent-bus"
+
+# 3. MCP registration helper.
+register_json() {
+  local config="$1"
+  local label="$2"
+  [ -f "${config}" ] || return 0
+  "${PYTHON_BIN}" - "${config}" "${label}" "${PYTHON_BIN}" "${LIB_DIR}" <<'PY'
+import json
+import sys
+
+path, label, python_bin, lib_dir = sys.argv[1:5]
+with open(path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+servers = data.setdefault("mcpServers", {})
+servers["agent-bus"] = {
+    "command": python_bin,
+    "args": ["-m", "agent_bus.server"],
+    "env": {"PYTHONPATH": lib_dir},
+}
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump(data, fh, indent=2, ensure_ascii=False)
+print("✅ Registered with %s: %s" % (label, path))
+PY
+}
+
+register_json "${HOME}/.claude.json" "Claude Code"
+register_json "${HOME}/.gemini/config/mcp_config.json" "Antigravity"
+register_json "${HOME}/.cursor/mcp.json" "Cursor"
+register_json "${HOME}/.codebuddy/mcp.json" "CodeBuddy"
+register_json "${HOME}/.kiro/settings/mcp.json" "Kiro"
+
+# 4. Codex uses TOML, not JSON.
+CODEX_CONFIG="${HOME}/.codex/config.toml"
+if [ -f "${CODEX_CONFIG}" ]; then
+  if ! grep -q '^\[mcp_servers\.agent-bus\]' "${CODEX_CONFIG}"; then
+    cat >> "${CODEX_CONFIG}" <<EOF
+
+[mcp_servers.agent-bus]
+command = "${PYTHON_BIN}"
+args = ["-m", "agent_bus.server"]
+env = { PYTHONPATH = "${LIB_DIR}" }
+EOF
+    echo "✅ Registered with Codex: ${CODEX_CONFIG}"
+  else
+    echo "ℹ️  Codex already registered"
+  fi
+fi
+
+# 5. DSH convenience link.
+if [ -d "${HOME}/.dsh" ]; then
+  mkdir -p "${HOME}/.dsh/doorbells"
+  ln -sf "${HOME}/.local/bin/agent-bus" "${HOME}/.dsh/bin/agent-bus" 2>/dev/null || true
+  echo "✅ DSH detected"
+fi
+
+# 6. Initialize the database (no fake agents).
+PYTHONPATH="${LIB_DIR}" "${PYTHON_BIN}" - <<'PY'
 from agent_bus.db import Database
+from agent_bus.platform_info import capabilities
 db = Database()
-db.register_agent('antigravity-lead', 'antigravity')
-db.register_agent('coordinator', 'claude-code')
-db.register_agent('deepseek-coder', 'dsh')
-db.register_agent('codex-lead', 'codex')
-print('✅ Initialized SQLite database with active agent registry.')
-"
+print("✅ Bus initialized: %s" % db.db_path)
+print("   platform: %s" % capabilities()["platform"])
+PY
 
 echo ""
-echo "🎉 Installation Complete! All agents are now connected to the bus."
-echo "👉 Verify anytime with: agent-bus agents"
+echo "🎉 Installation complete."
+echo "   agent-bus platform    # show transport capabilities"
+echo "   agent-bus agents      # list registered agents"
+echo "   agent-bus register <id> --framework generic"
+echo "   agent-bus identity set reviewer --role reviewer   # stable team identity"
+echo "   agent-bus hooks install --harness claude          # receive via hooks"
+echo "   agent-bus hooks install --harness antigravity"

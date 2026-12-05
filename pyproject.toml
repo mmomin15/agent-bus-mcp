@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-bus-mcp"
-version = "1.0.0"
-description = "Universal Multi-Agent Communication Bus MCP Server for Claude Code, Codex, Antigravity, and DSH"
+version = "2.0.0"
+description = "Universal Multi-Agent Communication Bus MCP Server for Claude Code, Codex, Antigravity, Cursor and DSH"
 readme = "README.md"
 authors = [{ name = "DeepZen Team" }]
 license = { text = "MIT" }
@@ -13,8 +13,6 @@ requires-python = ">=3.9"
 dependencies = []
 
 [project.optional-dependencies]
-# The README's test command (pytest tests/ -v) needs this. Install with:
-#   uv pip install --python .venv/bin/python -e ".[dev]"
 dev = ["pytest>=8.0"]
 
 [project.scripts]
