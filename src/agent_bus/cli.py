@@ -48,6 +48,7 @@ def cmd_send(args: argparse.Namespace, db: Database, doorbells: DoorbellManager)
         return 3
 
     resolved_to, agent_info = db.resolve_recipient(args.to)
+    endpoint = db.resolve_endpoint(resolved_to)  # live session: lets the doorbell wake it
     result = db.send_message(
         from_agent=args.sender,
         to_agent=resolved_to,
@@ -64,7 +65,7 @@ def cmd_send(args: argparse.Namespace, db: Database, doorbells: DoorbellManager)
         print("ℹ️  Duplicate send (idempotency_key); message #%s already exists." % result["message_id"])
         return 0
 
-    info: Dict[str, Any] = dict(agent_info or {
+    info: Dict[str, Any] = dict(endpoint or agent_info or {
         "agent_id": resolved_to,
         "framework": "generic",
         "doorbell_type": "file",
