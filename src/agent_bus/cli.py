@@ -658,11 +658,13 @@ def _configure_codex() -> None:
         [
             'command = "/usr/bin/python3"',
             'args = ["-m", "agent_bus.server"]',
-            # The bus is the user's own messaging layer; don't prompt per call.
-            'default_tools_approval_mode = "approve"',
         ],
     )
-    out = _toml_ensure(out, "mcp_servers.agent-bus.env", ['PYTHONPATH = "%s"' % lib])
+    out = _toml_ensure(
+        out,
+        "mcp_servers.agent-bus.env",
+        ['PYTHONPATH = "%s"' % lib, 'AGENT_BUS_MCP_TOOLS = "statusline"'],
+    )
     out = _toml_ensure(
         out, "tui", ['status_line_provider = { server = "agent-bus", tool = "statusline" }']
     )

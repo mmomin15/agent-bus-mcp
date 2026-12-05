@@ -67,8 +67,11 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 The installer copies a self-contained runtime to `~/.agent-bus/lib`, adds the
-`agent-bus` CLI, and registers the MCP server with every harness it detects
-(Claude Code, Antigravity, Cursor, CodeBuddy, Kiro, Codex TOML).
+`agent-bus` CLI, and installs the skill for Claude Code, Antigravity and Codex.
+Agents drive the bus with `agent-bus call <tool> key=value ...` (same implementation
+as the MCP tools, no per-conversation MCP process). MCP registration is opt-in:
+`AGENT_BUS_REGISTER_MCP=1 ./install.sh` registers the full server with every harness it
+detects. Then run `agent-bus hooks install --harness <claude|antigravity|codex>`.
 
 ### Verify
 

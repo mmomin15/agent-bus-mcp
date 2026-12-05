@@ -470,6 +470,15 @@ class MCPServer:
             },
         ]
 
+    def _exposed_tools(self) -> List[Dict[str, Any]]:
+        """AGENT_BUS_MCP_TOOLS=statusline: serve only the Codex footer, no bus_* tools.
+
+        Agents then use `agent-bus call` through the skill instead of MCP tools.
+        """
+        tools = self.get_tools_schema()
+        only = {t.strip() for t in os.environ.get("AGENT_BUS_MCP_TOOLS", "").split(",") if t.strip()}
+        return [t for t in tools if t["name"] in only] if only else tools
+
     def statusline_tree(self, state: Dict[str, Any]) -> Dict[str, Any]:
         """Codex footer: role plus the usage/model info Codex puts in its snapshot."""
         session_id = (state.get("thread") or {}).get("id")
@@ -857,7 +866,7 @@ class MCPServer:
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {"tools": self.get_tools_schema()},
+                "result": {"tools": self._exposed_tools()},
             }
         if method == "tools/call":
             params = req.get("params", {})

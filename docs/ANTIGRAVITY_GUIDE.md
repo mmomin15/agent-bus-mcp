@@ -52,7 +52,7 @@ the wrong width in tmux and are rejected for new roles.
 
 ## MCP configuration
 
-Add to `~/.gemini/config/mcp_config.json` (the installer does this):
+Optional (not needed when using the skill + `agent-bus call`): add to `~/.gemini/config/mcp_config.json`:
 
 ```json
 {

@@ -46,7 +46,7 @@ done
 
 # 1c. Skill (usage guidance) for harnesses that support skills.
 if [ -d "${SCRIPT_DIR}/skills/agent-bus" ]; then
-  for target in "${HOME}/.claude/skills" "${HOME}/.gemini/config/skills"; do
+  for target in "${HOME}/.claude/skills" "${HOME}/.gemini/config/skills" "${HOME}/.codex/skills"; do
     mkdir -p "${target}"
     rm -rf "${target}/agent-bus"
     cp -R "${SCRIPT_DIR}/skills/agent-bus" "${target}/agent-bus"
@@ -63,7 +63,11 @@ EOF
 chmod +x "${HOME}/.local/bin/agent-bus"
 echo "✅ CLI: ${HOME}/.local/bin/agent-bus"
 
-# 3. MCP registration helper.
+# 3. MCP registration is OFF by default: agents use `agent-bus call ...` through the
+#    skill (no per-conversation MCP process). Set AGENT_BUS_REGISTER_MCP=1 to also
+#    register the full MCP server. Codex's status line needs a (status-line-only)
+#    MCP entry, which `agent-bus hooks install --harness codex` writes.
+if [ "${AGENT_BUS_REGISTER_MCP:-0}" = "1" ]; then
 register_json() {
   local config="$1"
   local label="$2"
@@ -108,6 +112,7 @@ EOF
   else
     echo "ℹ️  Codex already registered"
   fi
+fi
 fi
 
 # 5. DSH convenience link.
