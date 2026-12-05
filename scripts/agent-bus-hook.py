@@ -92,14 +92,29 @@ def short(value: str) -> str:
     return cleaned[:8]
 
 
+def _under_codex() -> bool:
+    try:
+        from agent_bus import procmap
+
+        return procmap.harness_pid(("codex",)) is not None
+    except Exception:
+        return False
+
+
 def detect_harness(payload: Dict[str, Any], event: str) -> str:
     # Antigravity uses camelCase hookEventName/conversationId; Claude uses
     # snake_case hook_event_name. Check the payload shape first so a stray
     # CLAUDE_* variable in the parent environment cannot misroute the hook.
     if "hookEventName" in payload or "conversationId" in payload:
         return "antigravity"
+    # Codex speaks the Claude-style snake_case protocol but adds turn_id.
+    if "turn_id" in payload:
+        return "codex"
     if "CLAUDE_CODE_SESSION_ID" in os.environ or "CLAUDE_CODE_MESSAGING_SOCKET" in os.environ:
         return "claude"
+    # SessionStart carries no turn_id, so fall back to the process tree.
+    if "hook_event_name" in payload and _under_codex():
+        return "codex"
     if "hook_event_name" in payload:
         return "claude"
     if event in CLAUDE_EVENTS:
@@ -184,7 +199,7 @@ def ensure_agent(
     try:
         from agent_bus import procmap
 
-        harness_pid = procmap.harness_pid(("claude", "agy")) or 0
+        harness_pid = procmap.harness_pid(("claude", "agy", "codex")) or 0
     except Exception:
         harness_pid = 0
     db.register_session(
@@ -290,11 +305,11 @@ def main() -> None:
         harness = detect_harness(payload, event)
         db = Database()
         session_id = session_id_for(harness, payload)
-        if harness == "antigravity":
+        if harness in ("antigravity", "codex"):
             try:
                 from agent_bus import procmap
 
-                procmap.write_mapping(session_id)
+                procmap.write_mapping(session_id, (procmap.NAMES[harness],))
             except Exception:
                 pass
         cwd = payload.get("cwd") or os.getcwd()
@@ -350,7 +365,7 @@ def main() -> None:
                         "  bus_set_identity(agent_id='reviewer', role='reviewer')\n"
                         "确认前跨 agent 通信会被拒绝。"
                     )
-                if harness == "claude":
+                if harness in ("claude", "codex"):
                     emit_claude(event, warning, True, payload)
                 elif harness == "antigravity":
                     emit_antigravity(event, warning, True, payload)
@@ -374,7 +389,7 @@ def main() -> None:
         suppressed = (
             event == "Stop"
             and (
-                (harness == "claude" and payload.get("stop_hook_active"))
+                (harness in ("claude", "codex") and payload.get("stop_hook_active"))
                 or (harness == "antigravity" and payload.get("continuationActive"))
             )
         )
@@ -391,7 +406,7 @@ def main() -> None:
         )
         text = format_messages(messages) if messages else ""
 
-        if harness == "claude":
+        if harness in ("claude", "codex"):
             emit_claude(event, text, bool(messages), payload)
         elif harness == "antigravity":
             emit_antigravity(event, text, bool(messages), payload)

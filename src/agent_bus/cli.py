@@ -599,7 +599,12 @@ def cmd_hooks_install(args: argparse.Namespace, db: Database) -> int:
         print("   events: SessionStart, PreInvocation, Stop")
         return 0
 
-    path = Path.home() / ".claude" / "settings.json"
+    if harness == "codex":
+        path = Path.home() / ".codex" / "hooks.json"
+        label = "Codex"
+    else:
+        path = Path.home() / ".claude" / "settings.json"
+        label = "Claude Code"
     data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     hooks = data.setdefault("hooks", {})
     for event, groups in snippet["hooks"].items():
@@ -613,17 +618,37 @@ def cmd_hooks_install(args: argparse.Namespace, db: Database) -> int:
             existing.extend(groups)
     _backup(path)
     _write_json(path, data)
-    print("✅ Claude Code hooks merged: %s" % path)
+    print("✅ %s hooks merged: %s" % (label, path))
     print("   events: SessionStart, UserPromptSubmit, Stop")
     print("   command: %s" % command)
+    if harness == "codex":
+        _enable_codex_hooks_feature()
     return 0
+
+
+def _enable_codex_hooks_feature() -> None:
+    """Codex only runs hooks when [features] hooks = true."""
+    import re
+
+    cfg = Path.home() / ".codex" / "config.toml"
+    text = cfg.read_text(encoding="utf-8") if cfg.exists() else ""
+    if re.search(r"(?m)^\s*hooks\s*=\s*true\s*$", text):
+        print("   config.toml: features.hooks already enabled")
+        return
+    _backup(cfg)
+    if re.search(r"(?m)^\[features\]\s*$", text):
+        text = re.sub(r"(?m)^\[features\]\s*$", "[features]\nhooks = true", text, count=1)
+    else:
+        text = text.rstrip("\n") + "\n\n[features]\nhooks = true\n"
+    cfg.write_text(text, encoding="utf-8")
+    print("   config.toml: enabled [features] hooks = true")
 
 
 def _cmd_hooks(args: argparse.Namespace, db: Database) -> int:
     if getattr(args, "hooks_command", None) == "install":
         return cmd_hooks_install(args, db)
     if not hasattr(args, "harness"):
-        print("usage: agent-bus hooks {show|install} --harness claude|antigravity")
+        print("usage: agent-bus hooks {show|install} --harness claude|antigravity|codex")
         return 1
     return cmd_hooks_show(args, db)
 
@@ -747,9 +772,9 @@ def main() -> None:
     p_hooks = sub.add_parser("hooks", help="Show or install lifecycle hooks")
     hooks_sub = p_hooks.add_subparsers(dest="hooks_command")
     p_hshow = hooks_sub.add_parser("show", help="Print the hook JSON")
-    p_hshow.add_argument("--harness", choices=["claude", "antigravity"], default="claude")
+    p_hshow.add_argument("--harness", choices=["claude", "antigravity", "codex"], default="claude")
     p_hinst = hooks_sub.add_parser("install", help="Merge the hook into harness config")
-    p_hinst.add_argument("--harness", choices=["claude", "antigravity"], default="claude")
+    p_hinst.add_argument("--harness", choices=["claude", "antigravity", "codex"], default="claude")
 
     p_role = sub.add_parser("role", help="Manage the registered role registry")
     role_sub = p_role.add_subparsers(dest="role_command")

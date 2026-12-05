@@ -1024,18 +1024,18 @@ def test_procmap_roundtrip(tmp_path, monkeypatch):
     assert procmap.lookup(("no-such-comm",)) is None
 
 
-def test_antigravity_tmux_wake_skips_approval_prompt(monkeypatch):
-    from agent_bus.doorbells import antigravity as ag
+def test_tmux_wake_skips_approval_prompt(monkeypatch):
+    from agent_bus.doorbells import tmux_wake as ag
 
     calls = []
     monkeypatch.setattr(ag.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
     entry = {"tmux": {"socket": "/tmp/s", "pane": "%3"}, "state": "waiting for approval"}
-    assert not ag._tmux_wake(entry).pushed and not calls
+    assert not ag.tmux_wake(entry).pushed and not calls
     entry["state"] = "working"  # busy: the line just queues
-    res = ag._tmux_wake(entry)
+    res = ag.tmux_wake(entry)
     assert res.pushed and res.method == "tmux" and len(calls) == 2
     assert calls[0][:4] == ["tmux", "-S", "/tmp/s", "send-keys"]
-    assert not ag._tmux_wake({"state": "working"}).pushed
+    assert not ag.tmux_wake({"state": "working"}).pushed
 
 
 def test_closed_claims_are_kept_but_reported(tmp_path):
@@ -1089,3 +1089,15 @@ def test_resolve_endpoint_reaches_idle_live_session(tmp_path):
     with db.get_connection() as conn:
         conn.execute("UPDATE sessions SET last_seen=last_seen-100000")
     assert db.resolve_endpoint("author")["session_id"] == "idle-sess"
+
+
+def test_codex_doorbell_uses_codex_queue(monkeypatch, tmp_path):
+    from agent_bus.doorbells import codex as cx
+
+    calls = []
+    monkeypatch.setattr(cx.shutil, "which", lambda n: "/bin/codex")
+    monkeypatch.setattr(cx.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+    monkeypatch.setattr(cx.FileTouchDoorbell, "ring", lambda self, a, m: cx.DoorbellResult(ok=True, pushed=False, method="file"))
+    res = cx.CodexDoorbell().ring({"agent_id": "reviewer", "session_id": "thr-1"}, "hi")
+    assert res.pushed and res.method == "codex-queue"
+    assert calls[0][:5] == ["/bin/codex", "queue", "--resume", "--thread", "thr-1"]

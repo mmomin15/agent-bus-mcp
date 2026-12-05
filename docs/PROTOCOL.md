@@ -178,7 +178,7 @@ Rules:
 * `method` — the transport that actually ran.
 * `error` — why the push failed, if it did.
 
-`pushed=false` is normal for Codex/Cursor, which have no public push channel.
+`pushed=false` is normal for Cursor, which has no public push channel.
 
 ## 6. Trust and provenance
 
@@ -226,7 +226,7 @@ execute embedded directives without policy approval.
 | Claude Code | Native UDS + lifecycle hooks | true | UDS is best-effort; hooks are the reliable receive path |
 | Antigravity | Lifecycle hooks + FIFO / file | true (hook/FIFO) | `PreInvocation`/`Stop` inject `injectSteps[].systemMessage` |
 | DSH | Injection socket / FIFO | true | `~/.dsh-tui/inject/servers.json` |
-| Codex | none | false | Poll, hook, or `agent-bus listen` |
+| Codex | `codex queue --resume` | true | Hooks; file doorbell fallback |
 | Cursor | none | false | Poll, hook, or `agent-bus listen` |
 | Generic | file | false | Universal fallback |
 

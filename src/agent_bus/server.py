@@ -149,22 +149,27 @@ class MCPServer:
             return os.environ.get("DSH_SESSION_ID") or "dsh-%x" % os.getpid()
         if harness == "antigravity":
             return (
-                procmap.lookup()
+                procmap.lookup(("agy",))
                 or os.environ.get("AGY_SESSION_ID")
                 or os.environ.get("SUPERCONDUCTOR_TERMINAL_ID")
                 or "antigravity-%x" % os.getpid()
             )
         if harness == "codex":
-            return os.environ.get("CODEX_SESSION_ID") or "codex-%x" % os.getpid()
+            return (
+                procmap.lookup(("codex",))
+                or os.environ.get("CODEX_SESSION_ID")
+                or "codex-%x" % os.getpid()
+            )
         if harness == "cursor":
             return os.environ.get("CURSOR_SESSION_ID") or "cursor-%x" % os.getpid()
         return "generic-%x" % os.getpid()
 
     def _sync_session(self) -> None:
         """Antigravity: adopt the real conversation id once hook/status line recorded it."""
-        if self.current_framework != "antigravity":
+        names = procmap.NAMES.get(self.current_framework)
+        if not names:
             return
-        sid = procmap.lookup()
+        sid = procmap.lookup((names,))
         if sid and sid != self.current_session_id:
             self._auto_register()
 
@@ -185,10 +190,14 @@ class MCPServer:
                 or any(k.startswith("ANTIGRAVITY_") for k in os.environ)
                 or any(k.startswith("SUPERCONDUCTOR_") for k in os.environ)
                 or "AGY_SESSION_ID" in os.environ
-                or procmap.harness_pid() is not None
+                or procmap.harness_pid(("agy",)) is not None
             ):
                 harness = "antigravity"
-            elif "CODEX_HOME" in os.environ or "CODEX_SESSION_ID" in os.environ:
+            elif (
+                "CODEX_HOME" in os.environ
+                or "CODEX_SESSION_ID" in os.environ
+                or procmap.harness_pid(("codex",)) is not None
+            ):
                 harness = "codex"
             elif "CURSOR_SESSION_ID" in os.environ:
                 harness = "cursor"

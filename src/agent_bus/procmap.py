@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Optional, Sequence, Tuple
 
 PIDS_DIR = Path.home() / ".agent-bus" / "pids"
+# harness name -> process name (comm) of the harness that owns MCP/hook children
+NAMES = {"antigravity": "agy", "codex": "codex"}
 
 
 def _proc_info(pid: int) -> Optional[Tuple[int, str, str]]:
