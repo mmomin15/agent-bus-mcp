@@ -23,6 +23,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from . import procmap
 from .constants import (
     DEFAULT_AGENT_TTL_SECONDS,
     DEFAULT_MAX_DELIVERY_ATTEMPTS,
@@ -611,14 +612,39 @@ class Database:
         for session in sessions:
             if session["status"] == "active":
                 return session
-        # An idle but still running conversation (e.g. an agy waiting for the
-        # user) has no recent heartbeat; its live process makes it reachable.
+        # An idle or resumed conversation (e.g. an agy reopened in Herdr/tmux
+        # before its first hook turn) has no recent heartbeat; a live stored PID
+        # or a live procmap entry (written by the status line) makes it reachable.
         for session in sessions:
             pid, host = session.get("pid"), session.get("host")
-            if pid and host in (None, "", socket.gethostname()) and _pid_alive(int(pid)):
-                return session
+            if host in (None, "", socket.gethostname()):
+                if pid and _pid_alive(int(pid)):
+                    return session
+                sid = str(session.get("session_id") or "")
+                if sid and procmap.find_by_session(sid):
+                    return session
 
         agent = self.get_agent(agent_id)
+        with self.get_connection() as conn:
+            claim_rows = conn.execute(
+                "SELECT session_id FROM claims WHERE agent_id=? ORDER BY claimed_at DESC",
+                (agent_id,),
+            ).fetchall()
+        for row in claim_rows:
+            sid = str(row["session_id"] or "")
+            if sid and procmap.find_by_session(sid):
+                return {
+                    "session_id": sid,
+                    "agent_id": agent_id,
+                    "harness": (agent or {}).get("framework") or "antigravity",
+                    "doorbell_type": (agent or {}).get("doorbell_type") or "antigravity",
+                    "doorbell_target": (agent or {}).get("doorbell_target") or "",
+                    "pid": (agent or {}).get("pid"),
+                    "host": (agent or {}).get("host"),
+                    "last_seen": (agent or {}).get("last_seen"),
+                    "status": "procmap-live",
+                }
+
         if agent:
             return {
                 "session_id": None,

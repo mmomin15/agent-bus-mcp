@@ -1103,6 +1103,40 @@ def test_herdr_wake_and_antigravity_fallback(tmp_path, monkeypatch):
     assert r.pushed and r.method == "tmux" and len(tmux_calls) == 2
 
 
+def test_resolve_endpoint_uses_live_procmap_for_resumed_session(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+
+    from agent_bus import procmap
+    from agent_bus.db import Database
+
+    db = Database(db_path=str(tmp_path / "bus.db"))
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    db.register_agent("researcher", framework="antigravity", doorbell_type="antigravity")
+    db.register_session("resumed-sess", "researcher", "antigravity", pid=dead.pid)
+    with db.get_connection() as conn:
+        conn.execute(
+            "UPDATE sessions SET last_seen=last_seen-100000 WHERE session_id='resumed-sess'"
+        )
+    # Without a live procmap entry, dead PID falls back to agent-default (session_id=None).
+    monkeypatch.setattr(procmap, "find_by_session", lambda sid: None)
+    ep_dead = db.resolve_endpoint("researcher")
+    assert ep_dead is not None and ep_dead["session_id"] is None
+
+    # Once the resumed process writes a live procmap entry (e.g. via statusline in Herdr),
+    # resolve_endpoint recovers the session_id immediately even before the first hook turn.
+    monkeypatch.setattr(
+        procmap,
+        "find_by_session",
+        lambda sid: {"session_id": sid, "herdr": {"pane": "w7:p2"}, "state": "idle"}
+        if sid == "resumed-sess"
+        else None,
+    )
+    ep_live = db.resolve_endpoint("researcher")
+    assert ep_live is not None and ep_live["session_id"] == "resumed-sess"
+
+
 def test_closed_claims_are_kept_but_reported(tmp_path):
     import os
     import subprocess
