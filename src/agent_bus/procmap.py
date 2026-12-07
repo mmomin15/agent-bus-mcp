@@ -50,6 +50,19 @@ def _tmux_from_env() -> Optional[dict]:
     return {"socket": tmux.split(",")[0], "pane": pane}
 
 
+def _herdr_from_env() -> Optional[dict]:
+    if os.environ.get("HERDR_ENV") != "1" and not os.environ.get("HERDR_PANE_ID"):
+        return None
+    pane = os.environ.get("HERDR_PANE_ID", "").strip()
+    if not pane:
+        return None
+    info: dict = {"pane": pane}
+    session = (os.environ.get("HERDR_SESSION") or "").strip()
+    if session:
+        info["session"] = session
+    return info
+
+
 def write_mapping(
     session_id: str, names: Sequence[str] = ("agy",), state: Optional[str] = None
 ) -> bool:
@@ -72,6 +85,7 @@ def write_mapping(
             "session_id": session_id,
             "start": info[1],
             "tmux": _tmux_from_env() or old.get("tmux"),
+            "herdr": _herdr_from_env() or old.get("herdr"),
             "state": state if state is not None else old.get("state"),
         }
         payload = json.dumps(data)

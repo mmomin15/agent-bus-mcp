@@ -15,6 +15,7 @@ from typing import Any, Dict
 from ..platform_info import HAS_FIFO
 from .base import DoorbellResult
 from .file_touch import FileTouchDoorbell
+from .herdr_wake import ring_via_herdr
 from .tmux_wake import ring_via_tmux
 
 
@@ -24,7 +25,7 @@ class AntigravityDoorbell(FileTouchDoorbell):
         base = super().ring(agent_info, message_content)
 
         if base.ok:
-            woken = ring_via_tmux(agent_info)
+            woken = ring_via_herdr(agent_info) or ring_via_tmux(agent_info)
             if woken:
                 return woken
 

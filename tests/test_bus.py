@@ -1038,6 +1038,71 @@ def test_tmux_wake_skips_approval_prompt(monkeypatch):
     assert not ag.tmux_wake({"state": "working"}).pushed
 
 
+def test_procmap_records_herdr_env(tmp_path, monkeypatch):
+    import json
+    import os
+
+    from agent_bus import procmap
+
+    monkeypatch.setattr(procmap, "PIDS_DIR", tmp_path / "pids")
+    monkeypatch.setenv("HERDR_ENV", "1")
+    monkeypatch.setenv("HERDR_PANE_ID", "w1:p3")
+    monkeypatch.setenv("HERDR_SESSION", "work")
+    parent = procmap._proc_info(os.getppid())
+    if parent is None:
+        pytest.skip("no /proc")
+    assert procmap.write_mapping("conv-herdr", (parent[2],), state="idle")
+    entry = procmap.find_by_session("conv-herdr")
+    assert entry is not None
+    assert entry["herdr"] == {"pane": "w1:p3", "session": "work"}
+    # Keep saved herdr metadata if a follow-up update omits env vars.
+    monkeypatch.delenv("HERDR_ENV")
+    monkeypatch.delenv("HERDR_PANE_ID")
+    monkeypatch.delenv("HERDR_SESSION")
+    assert procmap.write_mapping("conv-herdr", (parent[2],), state="working")
+    saved = json.loads((tmp_path / "pids").glob("*.json").__next__().read_text())
+    assert saved["herdr"] == {"pane": "w1:p3", "session": "work"} and saved["state"] == "working"
+
+
+def test_herdr_wake_and_antigravity_fallback(tmp_path, monkeypatch):
+    import subprocess
+
+    from agent_bus import procmap
+    from agent_bus.doorbells import antigravity as ag_mod
+    from agent_bus.doorbells import herdr_wake as hw
+    from agent_bus.doorbells import tmux_wake as tw
+
+    calls = []
+    monkeypatch.setattr(hw, "_herdr_bin", lambda: "/usr/local/bin/herdr")
+    monkeypatch.setattr(hw.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+
+    entry = {"herdr": {"pane": "w1:p2", "session": "dev"}, "state": "waiting for confirmation"}
+    assert not hw.herdr_wake(entry).pushed and not calls
+
+    entry["state"] = "idle"
+    res = hw.herdr_wake(entry)
+    assert res.pushed and res.method == "herdr"
+    assert calls == [["/usr/local/bin/herdr", "--session", "dev", "agent", "prompt", "w1:p2", hw.WAKE_TEXT]]
+
+    def fail_blocked(*args, **kwargs):
+        raise subprocess.CalledProcessError(1, args[0], stderr='{"error":"agent_blocked"}')
+
+    monkeypatch.setattr(hw.subprocess, "run", fail_blocked)
+    blocked = hw.herdr_wake({"herdr": {"pane": "w1:p2"}, "state": "idle"})
+    assert not blocked.pushed and blocked.method == "file" and "agent_blocked" in (blocked.error or "")
+
+    # AntigravityDoorbell falls back cleanly to tmux when no herdr mapping is stored.
+    tmux_calls = []
+    monkeypatch.setattr(tw.subprocess, "run", lambda cmd, **kw: tmux_calls.append(cmd))
+    monkeypatch.setattr(procmap, "find_by_session", lambda sid: {"tmux": {"socket": "/tmp/s", "pane": "%1"}, "state": "idle"})
+    bell_path = tmp_path / "agy.bell"
+    r = ag_mod.AntigravityDoorbell().ring(
+        {"agent_id": "agy", "session_id": "s1", "doorbell_target": str(bell_path)},
+        "hello",
+    )
+    assert r.pushed and r.method == "tmux" and len(tmux_calls) == 2
+
+
 def test_closed_claims_are_kept_but_reported(tmp_path):
     import os
     import subprocess

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 import subprocess
-from typing import Any, Dict
+from typing import Any, Callable, Dict
 
 from .. import procmap
 from .base import DoorbellResult
@@ -38,11 +38,19 @@ def tmux_wake(entry: Dict[str, Any]) -> DoorbellResult:
         return DoorbellResult(ok=True, pushed=False, method="file", error="tmux wake failed: %s" % exc)
 
 
-def ring_via_tmux(agent_info: Dict[str, Any]) -> DoorbellResult | None:
-    """Wake the agent's pane if known; None when there is nothing to report."""
+def wake_mapped_session(
+    agent_info: Dict[str, Any],
+    wake_fn: Callable[[Dict[str, Any]], DoorbellResult],
+) -> DoorbellResult | None:
+    """Look up live session mapping and invoke ``wake_fn`` if found."""
     session_id = agent_info.get("session_id")
     entry = procmap.find_by_session(str(session_id)) if session_id else None
     if not entry:
         return None
-    woken = tmux_wake(entry)
+    woken = wake_fn(entry)
     return woken if (woken.pushed or woken.error) else None
+
+
+def ring_via_tmux(agent_info: Dict[str, Any]) -> DoorbellResult | None:
+    """Wake the agent's pane if known; None when there is nothing to report."""
+    return wake_mapped_session(agent_info, tmux_wake)
