@@ -62,6 +62,9 @@ def clean_env(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     # Most tests exercise transport, not the identity gate.
     monkeypatch.setenv("AGENT_BUS_IDENTITY_POLICY", "optional")
+    # Never touch live ~/.claude/sessions or spawn a real claude CLI in tests.
+    monkeypatch.setenv("AGENT_BUS_CLAUDE_CLI_FALLBACK", "0")
+    monkeypatch.setenv("CLAUDE_SESSIONS_DIR", str(tmp_path / "no-claude-sessions"))
     yield
 
 
@@ -1359,13 +1362,14 @@ def test_antigravity_conversation_service_spawn(tmp_path, monkeypatch):
         def __exit__(self, *a):
             return False
 
-    def fake_urlopen(req, timeout=5.0):
-        captured["url"] = req.full_url
-        captured["headers"] = dict(req.header_items())
-        captured["body"] = json.loads(req.data.decode("utf-8"))
-        return FakeResp()
+    class FakeOpener:
+        def open(self, req, timeout=5.0):
+            captured["url"] = req.full_url
+            captured["headers"] = dict(req.header_items())
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            return FakeResp()
 
-    monkeypatch.setattr(ag.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(ag.urllib.request, "build_opener", lambda *a: FakeOpener())
     res = ag.AntigravityDoorbell().ring(
         {"agent_id": "reviewer", "from_agent": "claude-a", "topic": "review", "message_id": "m7"},
         "Check diff",
@@ -1375,6 +1379,14 @@ def test_antigravity_conversation_service_spawn(tmp_path, monkeypatch):
     assert captured["body"]["projectId"] == "proj-1"
     assert "Check diff" in captured["body"]["prompt"][0]["text"]
 
+    # Non-loopback addresses must be refused so the CSRF token cannot leak.
+    monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "evil.example.com:5387")
+    refused = ag.AntigravityDoorbell().ring(
+        {"agent_id": "reviewer", "from_agent": "claude-a", "topic": "review", "message_id": "m7b"},
+        "Check diff",
+    )
+    assert refused.pushed is False and "non-loopback" in (refused.error or "")
+
 
 def test_claude_doorbell_falls_back_to_cli_relay(tmp_path, monkeypatch):
     import os
@@ -1383,8 +1395,10 @@ def test_claude_doorbell_falls_back_to_cli_relay(tmp_path, monkeypatch):
     from agent_bus.doorbells import claude as cl
 
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AGENT_BUS_CLAUDE_CLI_FALLBACK", "1")
     sessions_dir = tmp_path / ".claude" / "sessions"
     sessions_dir.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_SESSIONS_DIR", str(sessions_dir))
     (sessions_dir / ("%d.json" % os.getpid())).write_text(
         json.dumps(
             {
@@ -1401,8 +1415,10 @@ def test_claude_doorbell_falls_back_to_cli_relay(tmp_path, monkeypatch):
     monkeypatch.setattr(cl.shutil, "which", lambda n: "/usr/local/bin/claude")
 
     def fake_run(cmd, **kw):
-        calls.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0, stdout="sent", stderr="")
+        calls.append((cmd, kw))
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=json.dumps({"is_error": False, "num_turns": 2}), stderr=""
+        )
 
     monkeypatch.setattr(cl.subprocess, "run", fake_run)
     res = cl.ClaudeDoorbell().ring(
@@ -1415,12 +1431,22 @@ def test_claude_doorbell_falls_back_to_cli_relay(tmp_path, monkeypatch):
             "topic": "review",
             "message_id": "m8",
         },
-        "Looks good",
+        "UNTRUSTED_SECRET_PAYLOAD_SHOULD_NOT_ENTER_PROMPT",
     )
     assert res.ok is True and res.pushed is True and res.method == "claude-cli"
-    assert calls and calls[0][0] == "/usr/local/bin/claude"
-    assert "--allowedTools" in calls[0] and "ToolSearch,SendMessage" in calls[0]
-    assert "modeling-e1" in calls[0][2]
+    cmd, kw = calls[0]
+    assert cmd[0] == "/usr/local/bin/claude"
+    assert "--tools" in cmd and "ToolSearch,SendMessage" in cmd
+    assert "--strict-mcp-config" in cmd and "--no-session-persistence" in cmd
+    assert "--output-format" in cmd and "json" in cmd
+    # Prompt goes on stdin (not argv) and never embeds untrusted peer content.
+    assert "modeling-e1" in kw["input"]
+    assert "UNTRUSTED_SECRET_PAYLOAD_SHOULD_NOT_ENTER_PROMPT" not in kw["input"]
+    assert all("modeling-e1" not in arg for arg in cmd)
+
+    # Unmatched session_id must NOT fall back to an unrelated live session.
+    assert cl._lookup_claude_session("different-session") == (None, None)
+    assert cl._lookup_claude_session(None) == (None, None)
 
 
 def test_claude_doorbell_prefers_cli_when_uds_token_missing(tmp_path, monkeypatch):
@@ -1430,6 +1456,7 @@ def test_claude_doorbell_prefers_cli_when_uds_token_missing(tmp_path, monkeypatc
     from agent_bus.doorbells import claude as cl
 
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AGENT_BUS_CLAUDE_CLI_FALLBACK", "1")
     with tempfile.TemporaryDirectory(prefix="ab-", dir="/tmp") as short_dir:
         sock_path = str(Path(short_dir) / "c.sock")
         server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1440,8 +1467,10 @@ def test_claude_doorbell_prefers_cli_when_uds_token_missing(tmp_path, monkeypatc
             monkeypatch.setattr(cl.shutil, "which", lambda n: "/usr/local/bin/claude")
 
             def fake_run(cmd, **kw):
-                calls.append(cmd)
-                return subprocess.CompletedProcess(cmd, 0, stdout="sent", stderr="")
+                calls.append((cmd, kw))
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps({"is_error": False, "num_turns": 2}), stderr=""
+                )
 
             monkeypatch.setattr(cl.subprocess, "run", fake_run)
             res = cl.ClaudeDoorbell().ring(
@@ -1457,6 +1486,89 @@ def test_claude_doorbell_prefers_cli_when_uds_token_missing(tmp_path, monkeypatc
                 "Unauthenticated socket should prefer CLI relay",
             )
             assert res.ok is True and res.pushed is True and res.method == "claude-cli"
-            assert calls and ("uds:%s" % sock_path) in calls[0][2]
+            assert calls and ("uds:%s" % sock_path) in calls[0][1]["input"]
+
+            # When opt-in CLI fallback is disabled, do NOT report unauthenticated UDS as pushed.
+            monkeypatch.setenv("AGENT_BUS_CLAUDE_CLI_FALLBACK", "0")
+            res_off = cl.ClaudeDoorbell().ring(
+                {
+                    "agent_id": "author",
+                    "framework": "claude-code",
+                    "doorbell_type": "claude",
+                    "doorbell_target": json.dumps({"socket": sock_path}),
+                    "from_agent": "reviewer",
+                    "topic": "review",
+                    "message_id": "m11",
+                },
+                "Should stay file doorbell when relay disabled and no token",
+            )
+            assert res_off.ok is True and res_off.pushed is False and res_off.method == "file"
         finally:
             server_sock.close()
+
+
+def test_identity_claim_preserves_existing_session_and_uses_zero_pid(tmp_path, monkeypatch):
+    import argparse
+
+    from agent_bus import cli
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    db = Database(db_path=str(tmp_path / "bus.db"))
+    live_target = json.dumps({"socket": "/tmp/cc-socks/99.sock", "token": "secret"})
+    db.register_agent("author", framework="claude-code", doorbell_type="claude", doorbell_target=live_target)
+    db.register_session("sess-live", "author", "claude-code", "claude", live_target, pid=4242)
+
+    args = argparse.Namespace(
+        agent_id="author",
+        session_id="sess-live",
+        harness="claude-code",
+        workspace=str(tmp_path),
+        role="author",
+        name="",
+        framework="claude-code",
+        remember="none",
+    )
+    assert cli.cmd_identity_claim(args, db) == 0
+    sess = db.get_session("sess-live")
+    assert sess["doorbell_target"] == live_target
+    assert sess["pid"] == 4242
+
+    # Claiming a new Antigravity session registers pid=0 (never the short-lived CLI PID).
+    args2 = argparse.Namespace(
+        agent_id="reviewer",
+        session_id="conv-new",
+        harness="antigravity",
+        workspace=str(tmp_path),
+        role="reviewer",
+        name="",
+        framework="antigravity",
+        remember="none",
+    )
+    assert cli.cmd_identity_claim(args2, db) == 0
+    sess2 = db.get_session("conv-new")
+    assert sess2["doorbell_type"] == "antigravity"
+    assert sess2["pid"] == 0
+
+
+def test_fifo_rejects_regular_file_and_ps_uses_utc_c_locale(tmp_path, monkeypatch):
+    from agent_bus import procmap
+    from agent_bus.doorbells.antigravity import _ring_fifo
+
+    regular = tmp_path / "reviewer.fifo"
+    regular.write_text("not a fifo", encoding="utf-8")
+    res = _ring_fifo(regular)
+    assert res is not None and res.pushed is False and "not a FIFO" in (res.error or "")
+
+    captured_env = {}
+
+    def fake_check_output(cmd, **kw):
+        captured_env["cmd"] = cmd
+        captured_env["env"] = kw.get("env", {})
+        return "  123 Mon Dec  8 21:00:00 2026 /Applications/Antigravity.app/Contents/MacOS/agy\n"
+
+    monkeypatch.setattr(procmap.subprocess, "check_output", fake_check_output)
+    info = procmap._proc_info_ps(999)
+    assert info == (123, "Mon Dec 8 21:00:00 2026", "agy")
+    assert "-ww" in captured_env["cmd"]
+    assert captured_env["env"].get("LC_ALL") == "C"
+    assert captured_env["env"].get("TZ") == "UTC"

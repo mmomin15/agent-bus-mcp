@@ -15,9 +15,12 @@ the driver uses:
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import stat
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -28,6 +31,8 @@ from .base import DoorbellResult
 from .file_touch import FileTouchDoorbell
 from .herdr_wake import ring_via_herdr
 from .tmux_wake import ring_via_tmux
+
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
 def _fifo_candidates(agent_id: str, session_id: Optional[str]) -> List[Path]:
@@ -40,8 +45,17 @@ def _fifo_candidates(agent_id: str, session_id: Optional[str]) -> List[Path]:
 
 
 def _ring_fifo(fifo_path: Path) -> Optional[DoorbellResult]:
-    if not fifo_path.exists():
+    try:
+        st = os.stat(str(fifo_path))
+    except OSError:
         return None
+    if not stat.S_ISFIFO(st.st_mode):
+        return DoorbellResult(
+            ok=True,
+            pushed=False,
+            method="file",
+            error="doorbell path is not a FIFO: %s" % fifo_path,
+        )
     try:
         fd = os.open(str(fifo_path), os.O_WRONLY | os.O_NONBLOCK)
         try:
@@ -58,6 +72,19 @@ def _ring_fifo(fifo_path: Path) -> Optional[DoorbellResult]:
         )
 
 
+def _is_loopback_address(ls_addr: str) -> bool:
+    try:
+        parsed = urllib.parse.urlsplit("http://%s" % ls_addr)
+    except ValueError:
+        return False
+    return (parsed.hostname or "").lower() in _LOOPBACK_HOSTS and parsed.port is not None
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _spawn_via_conversation_service(
     agent_info: Dict[str, Any], message_content: str
 ) -> Optional[DoorbellResult]:
@@ -68,6 +95,13 @@ def _spawn_via_conversation_service(
     csrf = (os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
     if not ls_addr or not csrf:
         return None
+    if not _is_loopback_address(ls_addr):
+        return DoorbellResult(
+            ok=True,
+            pushed=False,
+            method="file",
+            error="ConversationService refused non-loopback address",
+        )
 
     payload = fence_peer_message(
         from_agent=str(agent_info.get("from_agent") or "agent-bus"),
@@ -101,8 +135,12 @@ def _spawn_via_conversation_service(
         },
         method="POST",
     )
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirectHandler(),
+    )
     try:
-        with urllib.request.urlopen(req, timeout=5.0) as resp:
+        with opener.open(req, timeout=5.0) as resp:
             if 200 <= resp.status < 300:
                 return DoorbellResult(ok=True, pushed=True, method="conversation-service")
             return DoorbellResult(
@@ -111,7 +149,7 @@ def _spawn_via_conversation_service(
                 method="file",
                 error="ConversationService returned HTTP %d" % resp.status,
             )
-    except (OSError, urllib.error.URLError) as exc:
+    except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError) as exc:
         return DoorbellResult(
             ok=True,
             pushed=False,

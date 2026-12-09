@@ -6,11 +6,10 @@ advertises live sessions in ``~/.claude/sessions/<pid>.json``). Because the
 raw socket wire format is private and version-sensitive, this driver:
 
 1. always writes the durable file doorbell first,
-2. tries the native UDS for an active wakeup,
-3. if UDS fails and ``claude`` CLI is available (unless disabled via
-   ``AGENT_BUS_CLAUDE_CLI_FALLBACK=0``), falls back to a one-shot headless
-   ``claude -p --allowedTools ToolSearch,SendMessage`` relay targeting
-   ``uds:<sock>`` or the registered peer name, and
+2. tries the native authenticated UDS when both socket and token are present,
+3. when opted in via ``AGENT_BUS_CLAUDE_CLI_FALLBACK=1``, sends a sanitized
+   static wake nudge (never untrusted peer message content) via a locked-down
+   one-shot ``claude -p`` ``SendMessage`` relay, and
 4. reports honestly whether the push succeeded.
 """
 
@@ -18,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -34,6 +34,7 @@ CLAUDE_CLI_MODEL_ENV = "AGENT_BUS_CLAUDE_RELAY_MODEL"
 CLAUDE_CLI_FALLBACK_ENV = "AGENT_BUS_CLAUDE_CLI_FALLBACK"
 DEFAULT_RELAY_MODEL = "haiku"
 RELAY_TIMEOUT_SECONDS = 45.0
+_SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9_.:-]")
 
 
 def _pid_alive(pid: int) -> bool:
@@ -54,39 +55,59 @@ def _sessions_dir() -> Path:
 def _lookup_claude_session(
     session_id: Optional[str] = None,
 ) -> Tuple[Optional[str], Optional[str]]:
-    """Return ``(messagingSocketPath, peer_name)`` from ``~/.claude/sessions/*.json``."""
+    """Return ``(messagingSocketPath, peer_name)`` for an exact live session match.
+
+    Requires a non-empty ``session_id`` matching either ``sessionId`` or ``name``
+    in ``~/.claude/sessions/*.json`` so messages are never misrouted to an
+    unrelated Claude conversation.
+    """
+    if not session_id:
+        return None, None
     directory = _sessions_dir()
     if not directory.is_dir():
         return None, None
-    best_live: Optional[Tuple[int, str, Optional[str]]] = None
     for path in directory.glob("*.json"):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
+        if not isinstance(data, dict):
+            continue
         pid = data.get("pid")
         sock = data.get("messagingSocketPath")
         name = data.get("name")
-        if not isinstance(pid, int) or not _pid_alive(pid):
+        if not isinstance(pid, int) or isinstance(pid, bool) or not _pid_alive(pid):
             continue
-        if session_id and (
-            data.get("sessionId") == session_id or name == session_id
-        ):
+        if data.get("sessionId") == session_id or name == session_id:
             return (str(sock) if sock else None), (str(name) if name else None)
-        if sock and os.path.exists(str(sock)):
-            updated = int(data.get("updatedAt") or data.get("startedAt") or 0)
-            if best_live is None or updated > best_live[0]:
-                best_live = (updated, str(sock), str(name) if name else None)
-    if best_live is not None:
-        return best_live[1], best_live[2]
     return None, None
 
 
-def _send_via_claude_cli(target: str, payload: str) -> DoorbellResult:
-    """Fallback relay via sanctioned ``claude -p`` + ``SendMessage`` tool."""
-    if os.environ.get(CLAUDE_CLI_FALLBACK_ENV, "1") == "0":
+def _sanitize_label(value: str, default: str) -> str:
+    cleaned = _SAFE_TOKEN_RE.sub("", (value or "").strip())[:64]
+    return cleaned or default
+
+
+def _build_wake_nudge(agent_info: Dict[str, Any]) -> str:
+    """Build a static, injection-safe wake nudge pointing the recipient at SQLite inbox."""
+    sender = _sanitize_label(str(agent_info.get("from_agent") or ""), "peer")
+    topic = _sanitize_label(str(agent_info.get("topic") or ""), "general")
+    msg_id = _sanitize_label(str(agent_info.get("message_id") or "")[:12], "new")
+    return (
+        "[agent-bus] New message #%s from %s (topic: %s). "
+        "Read it with bus_inbox or `agent-bus inbox`."
+        % (msg_id, sender, topic)
+    )
+
+
+def _send_via_claude_cli(target: str, wake_nudge: str) -> DoorbellResult:
+    """Opt-in wake relay via locked-down ``claude -p`` + ``SendMessage`` tool."""
+    if os.environ.get(CLAUDE_CLI_FALLBACK_ENV, "0") != "1":
         return DoorbellResult(
-            ok=True, pushed=False, method="file", error="claude-cli fallback disabled"
+            ok=True,
+            pushed=False,
+            method="file",
+            error="claude-cli fallback disabled (set %s=1 to enable)" % CLAUDE_CLI_FALLBACK_ENV,
         )
     claude_bin = shutil.which("claude")
     if not claude_bin:
@@ -97,28 +118,35 @@ def _send_via_claude_cli(target: str, payload: str) -> DoorbellResult:
     prompt = (
         "Load SendMessage with ToolSearch (query \"select:SendMessage\"). "
         "Call SendMessage exactly once with `to` set to %s and `message` set "
-        "verbatim to the JSON string below. Do not call any other tool.\n\n%s"
-        % (json.dumps(target), json.dumps(payload, ensure_ascii=False))
+        "to %s. Do not call any other tool."
+        % (json.dumps(target), json.dumps(wake_nudge))
     )
     cmd = [
         claude_bin,
         "-p",
-        prompt,
         "--model",
         model,
+        "--tools",
+        "ToolSearch,SendMessage",
         "--allowedTools",
         "ToolSearch,SendMessage",
+        "--strict-mcp-config",
+        "--setting-sources",
+        "",
+        "--no-session-persistence",
         "--output-format",
-        "text",
+        "json",
     ]
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            cwd=tempfile.gettempdir(),
-            timeout=RELAY_TIMEOUT_SECONDS,
-        )
+        with tempfile.TemporaryDirectory(prefix="agent-bus-relay-") as workdir:
+            proc = subprocess.run(
+                cmd,
+                input=prompt,
+                capture_output=True,
+                text=True,
+                cwd=workdir,
+                timeout=RELAY_TIMEOUT_SECONDS,
+            )
     except (OSError, subprocess.SubprocessError) as exc:
         return DoorbellResult(
             ok=True,
@@ -126,15 +154,38 @@ def _send_via_claude_cli(target: str, payload: str) -> DoorbellResult:
             method="file",
             error="claude-cli relay failed: %s" % exc,
         )
-    if proc.returncode == 0:
-        return DoorbellResult(ok=True, pushed=True, method="claude-cli")
-    detail = (proc.stderr or proc.stdout or "").strip()[:200]
-    return DoorbellResult(
-        ok=True,
-        pushed=False,
-        method="file",
-        error="claude-cli relay exited %d: %s" % (proc.returncode, detail),
-    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[:200]
+        return DoorbellResult(
+            ok=True,
+            pushed=False,
+            method="file",
+            error="claude-cli relay exited %d: %s" % (proc.returncode, detail),
+        )
+    try:
+        resp = json.loads(proc.stdout or "")
+    except ValueError:
+        return DoorbellResult(
+            ok=True,
+            pushed=False,
+            method="file",
+            error="claude-cli relay returned non-JSON output",
+        )
+    if not isinstance(resp, dict) or resp.get("is_error") is True:
+        return DoorbellResult(
+            ok=True,
+            pushed=False,
+            method="file",
+            error="claude-cli relay reported an error",
+        )
+    if resp.get("num_turns", 1) < 1:
+        return DoorbellResult(
+            ok=True,
+            pushed=False,
+            method="file",
+            error="claude-cli relay did not execute any tool turn",
+        )
+    return DoorbellResult(ok=True, pushed=True, method="claude-cli")
 
 
 class ClaudeDoorbell(FileTouchDoorbell):
@@ -151,7 +202,8 @@ class ClaudeDoorbell(FileTouchDoorbell):
             )
 
         sock_path, token, peer_name = self._resolve_socket_and_token(agent_info)
-        if (not sock_path or not os.path.exists(sock_path)) and not peer_name:
+        has_live_sock = bool(sock_path and os.path.exists(sock_path))
+        if not has_live_sock and not peer_name:
             return DoorbellResult(
                 ok=base.ok,
                 pushed=False,
@@ -159,42 +211,31 @@ class ClaudeDoorbell(FileTouchDoorbell):
                 error="no live Claude messaging socket",
             )
 
-        payload = fence_peer_message(
-            from_agent=str(agent_info.get("from_agent") or "agent-bus"),
-            to_agent=str(agent_info.get("agent_id") or "claude"),
-            topic=str(agent_info.get("topic") or "general"),
-            trust=str(agent_info.get("trust") or "unverified"),
-            verified=bool(agent_info.get("sender_verified")),
-            message_id=str(agent_info.get("message_id") or ""),
-            content=message_content,
-        )
-
-        uds_error: Optional[str] = None
-        has_live_sock = bool(sock_path and os.path.exists(sock_path))
         cli_target = ("uds:%s" % sock_path) if has_live_sock else peer_name
+        uds_error: Optional[str] = None
 
-        # When no UDS auth token is present (e.g. a non-Claude sender reading
-        # ~/.claude/sessions/<pid>.json), Claude's peer socket may silently drop
-        # unauthenticated raw JSON frames. Prefer the sanctioned `claude -p`
-        # SendMessage relay first in that case.
-        if not token and cli_target:
-            cli_res = _send_via_claude_cli(cli_target, payload)
-            if cli_res.pushed:
-                return cli_res
-            uds_error = cli_res.error
-
-        if has_live_sock:
+        # Authenticated UDS fast path: only send raw UDS frames when a token is
+        # present (or no CLI target exists and caller explicitly bound a socket).
+        if has_live_sock and token:
+            payload = fence_peer_message(
+                from_agent=str(agent_info.get("from_agent") or "agent-bus"),
+                to_agent=str(agent_info.get("agent_id") or "claude"),
+                topic=str(agent_info.get("topic") or "general"),
+                trust=str(agent_info.get("trust") or "unverified"),
+                verified=bool(agent_info.get("sender_verified")),
+                message_id=str(agent_info.get("message_id") or ""),
+                content=message_content,
+            )
             try:
                 conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 conn.settimeout(3.0)
                 conn.connect(sock_path)
                 try:
-                    if token:
-                        conn.sendall(
-                            (json.dumps({"type": "auth", "token": token}) + "\n").encode(
-                                "utf-8"
-                            )
+                    conn.sendall(
+                        (json.dumps({"type": "auth", "token": token}) + "\n").encode(
+                            "utf-8"
                         )
+                    )
                     frame = {
                         "type": "user",
                         "message": {"role": "user", "content": payload},
@@ -208,8 +249,8 @@ class ClaudeDoorbell(FileTouchDoorbell):
             except Exception as exc:  # socket errors are numerous; report, don't crash
                 uds_error = "uds delivery failed: %s" % exc
 
-        if token and cli_target:
-            cli_res = _send_via_claude_cli(cli_target, payload)
+        if cli_target:
+            cli_res = _send_via_claude_cli(cli_target, _build_wake_nudge(agent_info))
             if cli_res.pushed:
                 return cli_res
             combined = "; ".join(x for x in (uds_error, cli_res.error) if x)
@@ -236,7 +277,8 @@ class ClaudeDoorbell(FileTouchDoorbell):
             if text.startswith("{"):
                 try:
                     data = json.loads(text)
-                    return data.get("socket"), data.get("token"), data.get("peer_name")
+                    if isinstance(data, dict):
+                        return data.get("socket"), data.get("token"), data.get("peer_name")
                 except (ValueError, TypeError):
                     pass
             if text.endswith(".sock") and os.path.exists(text):

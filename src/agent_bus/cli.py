@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import select
+import stat
 import sys
 import time
 from pathlib import Path
@@ -407,13 +408,18 @@ def cmd_identity_claim(args: argparse.Namespace, db: Database) -> int:
             role=args.role or None,
             ephemeral=False,
         )
-    db.register_session(
-        session_id=session_id,
-        agent_id=agent_id,
-        harness=effective_fw,
-        doorbell_type=doorbell_type,
-        doorbell_target=doorbell_target,
-    )
+    # Never clobber an existing server-registered session endpoint (e.g. a live
+    # Claude socket+token), never record the short-lived CLI's PID (use pid=0),
+    # and skip synthetic `generic` fallback sessions.
+    if effective_fw != "generic" and db.get_session(session_id) is None:
+        db.register_session(
+            session_id=session_id,
+            agent_id=agent_id,
+            harness=effective_fw,
+            doorbell_type=doorbell_type,
+            doorbell_target=doorbell_target,
+            pid=0,
+        )
 
     if args.remember == "workspace":
         path = identity.use_in_workspace(agent_id, workspace)
@@ -760,13 +766,13 @@ def cmd_stats(args: argparse.Namespace, db: Database) -> int:
 def _resolve_listen_agent(args: argparse.Namespace, db: Database) -> Optional[str]:
     if args.agent:
         return args.agent
+    env_id = (os.environ.get("AGENT_BUS_AGENT_ID") or "").strip()
+    if env_id:
+        return env_id
     harness = _detect_harness()
     session_id = _default_session_id(harness)
     claimed = db.get_claim(session_id)
-    if claimed:
-        return claimed
-    env_id = (os.environ.get("AGENT_BUS_AGENT_ID") or "").strip()
-    return env_id or None
+    return claimed or None
 
 
 def _print_listen_messages(messages: List[Dict[str, Any]], as_json: bool) -> None:
@@ -784,10 +790,13 @@ def _print_listen_messages(messages: List[Dict[str, Any]], as_json: bool) -> Non
 
 
 def _open_listen_fifo(fifo_path: Path) -> tuple[int, int, bool]:
-    """Ensure ``fifo_path`` exists and open non-blocking read + sentinel write fds."""
+    """Ensure ``fifo_path`` is a FIFO and open non-blocking read + sentinel write fds."""
     fifo_path.parent.mkdir(parents=True, exist_ok=True)
     created = False
-    if not fifo_path.exists():
+    if fifo_path.exists():
+        if not stat.S_ISFIFO(os.stat(str(fifo_path)).st_mode):
+            raise OSError("not a FIFO: %s" % fifo_path)
+    else:
         os.mkfifo(str(fifo_path), 0o600)
         created = True
     read_fd = os.open(str(fifo_path), os.O_RDONLY | os.O_NONBLOCK)

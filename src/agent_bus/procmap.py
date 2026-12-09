@@ -32,11 +32,15 @@ def _proc_info_procfs(pid: int) -> Optional[Tuple[int, str, str]]:
 
 def _proc_info_ps(pid: int) -> Optional[Tuple[int, str, str]]:
     """Read (ppid, starttime, comm) via POSIX/BSD ``ps`` (macOS fallback)."""
+    env = dict(os.environ)
+    env["LC_ALL"] = "C"
+    env["TZ"] = "UTC"
     try:
         out = subprocess.check_output(
-            ["ps", "-p", str(pid), "-o", "ppid=,lstart=,comm="],
+            ["ps", "-ww", "-p", str(pid), "-o", "ppid=,lstart=,comm="],
             stderr=subprocess.DEVNULL,
             text=True,
+            env=env,
             timeout=2.0,
         ).strip()
     except (OSError, subprocess.SubprocessError):
@@ -47,7 +51,7 @@ def _proc_info_ps(pid: int) -> Optional[Tuple[int, str, str]]:
     if len(parts) < 7 or not parts[0].isdigit():
         return None
     ppid = int(parts[0])
-    # lstart is 5 whitespace-separated fields: e.g. "Mon Dec  8 20:48:00 2026"
+    # lstart under LC_ALL=C / TZ=UTC is 5 whitespace-separated fields.
     start = " ".join(parts[1:6])
     comm = Path(parts[6].strip()).name
     return ppid, start, comm
@@ -55,7 +59,7 @@ def _proc_info_ps(pid: int) -> Optional[Tuple[int, str, str]]:
 
 def _proc_info(pid: int) -> Optional[Tuple[int, str, str]]:
     """Return (ppid, starttime, comm) for ``pid`` or None."""
-    if Path("/proc").is_dir():
+    if Path("/proc/self/stat").is_file():
         return _proc_info_procfs(pid)
     return _proc_info_ps(pid)
 
