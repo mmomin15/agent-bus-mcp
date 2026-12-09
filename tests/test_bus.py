@@ -268,52 +268,55 @@ def test_file_doorbell_reports_durable_not_pushed(tmp_path, monkeypatch):
 
 
 def test_claude_uds_delivery_and_fence(tmp_path):
-    sock_path = str(tmp_path / "claude.sock")
-    token = "tok-test"
-    received = []
-    ready = threading.Event()
+    import tempfile
 
-    def server():
-        server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        server_sock.bind(sock_path)
-        server_sock.listen(1)
-        ready.set()
-        conn, _ = server_sock.accept()
-        with conn.makefile("r") as fh:
-            for line in fh:
-                received.append(line.strip())
-        conn.close()
-        server_sock.close()
+    with tempfile.TemporaryDirectory(prefix="ab-", dir="/tmp") as short_dir:
+        sock_path = str(Path(short_dir) / "c.sock")
+        token = "tok-test"
+        received = []
+        ready = threading.Event()
 
-    thread = threading.Thread(target=server, daemon=True)
-    thread.start()
-    ready.wait(timeout=2.0)
+        def server():
+            server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            server_sock.bind(sock_path)
+            server_sock.listen(1)
+            ready.set()
+            conn, _ = server_sock.accept()
+            with conn.makefile("r") as fh:
+                for line in fh:
+                    received.append(line.strip())
+            conn.close()
+            server_sock.close()
 
-    doorbell = ClaudeDoorbell()
-    result = doorbell.ring(
-        {
-            "agent_id": "claude-a",
-            "framework": "claude-code",
-            "doorbell_type": "claude",
-            "doorbell_target": json.dumps({"socket": sock_path, "token": token}),
-            "from_agent": "codex-b",
-            "topic": "task",
-            "message_id": "m1",
-            "trust": TRUST_UNVERIFIED,
-            "sender_verified": False,
-        },
-        "Please inspect PR #12",
-    )
-    thread.join(timeout=2.0)
+        thread = threading.Thread(target=server, daemon=True)
+        thread.start()
+        ready.wait(timeout=2.0)
 
-    assert result.ok is True
-    assert result.pushed is True
-    assert result.method == "uds"
-    assert json.loads(received[0]) == {"type": "auth", "token": token}
-    frame = json.loads(received[1])
-    assert frame["type"] == "user"
-    assert "BEGIN AGENT-BUS PEER MESSAGE" in frame["message"]["content"]
-    assert "Please inspect PR #12" in frame["message"]["content"]
+        doorbell = ClaudeDoorbell()
+        result = doorbell.ring(
+            {
+                "agent_id": "claude-a",
+                "framework": "claude-code",
+                "doorbell_type": "claude",
+                "doorbell_target": json.dumps({"socket": sock_path, "token": token}),
+                "from_agent": "codex-b",
+                "topic": "task",
+                "message_id": "m1",
+                "trust": TRUST_UNVERIFIED,
+                "sender_verified": False,
+            },
+            "Please inspect PR #12",
+        )
+        thread.join(timeout=2.0)
+
+        assert result.ok is True
+        assert result.pushed is True
+        assert result.method == "uds"
+        assert json.loads(received[0]) == {"type": "auth", "token": token}
+        frame = json.loads(received[1])
+        assert frame["type"] == "user"
+        assert "BEGIN AGENT-BUS PEER MESSAGE" in frame["message"]["content"]
+        assert "Please inspect PR #12" in frame["message"]["content"]
 
 
 def test_claude_without_socket_falls_back_to_file(tmp_path, monkeypatch):
@@ -1273,3 +1276,148 @@ def test_codex_cache_hit_rates_overall_and_recent():
     assert round(overall) == 85 and round(recent) == 80
     assert cs._cache_rates("t", snap(1700, 300))[1] == recent  # unchanged poll keeps the last value
     assert cs._cache_rates("t", {}) is None
+
+
+def test_antigravity_conversation_id_env_beats_procmap(temp_db, clean_env, monkeypatch):
+    from agent_bus import cli, procmap
+
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "conv-chat-2")
+    monkeypatch.setattr(procmap, "lookup", lambda names=("agy",): "conv-chat-1-stale")
+
+    server = MCPServer(db=temp_db)
+    assert server.current_framework == "antigravity"
+    assert server.current_session_id == "conv-chat-2"
+    # _sync_session must not clobber the per-conversation env id with shared-PID procmap.
+    server._sync_session()
+    assert server.current_session_id == "conv-chat-2"
+    assert cli._detect_harness() == "antigravity"
+    assert cli._default_session_id("antigravity") == "conv-chat-2"
+
+
+def test_listen_wakes_immediately_on_antigravity_fifo(tmp_path, monkeypatch, capsys):
+    import argparse
+
+    from agent_bus import cli
+    from agent_bus.doorbells.antigravity import AntigravityDoorbell
+    from agent_bus.platform_info import HAS_FIFO
+
+    if not HAS_FIFO:
+        pytest.skip("FIFO unavailable")
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    db = Database(db_path=str(tmp_path / "bus.db"))
+    db.register_agent("reviewer", framework="antigravity", doorbell_type="antigravity")
+
+    args = argparse.Namespace(agent="reviewer", timeout=5.0, as_json=True, no_fifo=False)
+    rc_holder = []
+
+    def run_listener():
+        rc_holder.append(cli.cmd_listen(args, db))
+
+    listener = threading.Thread(target=run_listener, daemon=True)
+    listener.start()
+
+    fifo = tmp_path / ".agent-bus" / "doorbells" / "reviewer.fifo"
+    deadline = time.monotonic() + 2.0
+    while not fifo.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert fifo.exists()
+
+    t0 = time.monotonic()
+    db.send_message(from_agent="author", to_agent="reviewer", content="FIFO wake check")
+    res = AntigravityDoorbell().ring(
+        {"agent_id": "reviewer", "from_agent": "author", "topic": "review", "message_id": "m9"},
+        "FIFO wake check",
+    )
+    listener.join(timeout=2.0)
+    elapsed = time.monotonic() - t0
+
+    assert res.ok is True and res.pushed is True and res.method == "fifo"
+    assert rc_holder == [0]
+    assert elapsed < 0.8
+    out = json.loads(capsys.readouterr().out)
+    assert len(out) == 1 and out[0]["content"] == "FIFO wake check"
+
+
+def test_antigravity_conversation_service_spawn(tmp_path, monkeypatch):
+    from agent_bus.doorbells import antigravity as ag
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AGENT_BUS_ANTIGRAVITY_SPAWN", "1")
+    monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "localhost:5387")
+    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "csrf-xyz")
+    monkeypatch.setenv("ANTIGRAVITY_PROJECT_ID", "proj-1")
+
+    captured = {}
+
+    class FakeResp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout=5.0):
+        captured["url"] = req.full_url
+        captured["headers"] = dict(req.header_items())
+        captured["body"] = json.loads(req.data.decode("utf-8"))
+        return FakeResp()
+
+    monkeypatch.setattr(ag.urllib.request, "urlopen", fake_urlopen)
+    res = ag.AntigravityDoorbell().ring(
+        {"agent_id": "reviewer", "from_agent": "claude-a", "topic": "review", "message_id": "m7"},
+        "Check diff",
+    )
+    assert res.ok is True and res.pushed is True and res.method == "conversation-service"
+    assert captured["url"] == "http://localhost:5387/product.v1.ConversationService/CreateConversation"
+    assert captured["body"]["projectId"] == "proj-1"
+    assert "Check diff" in captured["body"]["prompt"][0]["text"]
+
+
+def test_claude_doorbell_falls_back_to_cli_relay(tmp_path, monkeypatch):
+    import os
+    import subprocess
+
+    from agent_bus.doorbells import claude as cl
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    sessions_dir = tmp_path / ".claude" / "sessions"
+    sessions_dir.mkdir(parents=True)
+    (sessions_dir / ("%d.json" % os.getpid())).write_text(
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "sessionId": "sess-claude-1",
+                "name": "modeling-e1",
+                "messagingSocketPath": str(tmp_path / "missing.sock"),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    calls = []
+    monkeypatch.setattr(cl.shutil, "which", lambda n: "/usr/local/bin/claude")
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="sent", stderr="")
+
+    monkeypatch.setattr(cl.subprocess, "run", fake_run)
+    res = cl.ClaudeDoorbell().ring(
+        {
+            "agent_id": "author",
+            "framework": "claude-code",
+            "doorbell_type": "claude",
+            "session_id": "sess-claude-1",
+            "from_agent": "reviewer",
+            "topic": "review",
+            "message_id": "m8",
+        },
+        "Looks good",
+    )
+    assert res.ok is True and res.pushed is True and res.method == "claude-cli"
+    assert calls and calls[0][0] == "/usr/local/bin/claude"
+    assert "--allowedTools" in calls[0] and "ToolSearch,SendMessage" in calls[0]
+    assert "modeling-e1" in calls[0][2]

@@ -159,7 +159,8 @@ class MCPServer:
             return os.environ.get("DSH_SESSION_ID") or "dsh-%x" % os.getpid()
         if harness == "antigravity":
             return (
-                procmap.lookup(("agy",))
+                os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+                or procmap.lookup(("agy",))
                 or os.environ.get("AGY_SESSION_ID")
                 or os.environ.get("SUPERCONDUCTOR_TERMINAL_ID")
                 or "antigravity-%x" % os.getpid()
@@ -176,6 +177,12 @@ class MCPServer:
 
     def _sync_session(self) -> None:
         """Antigravity: adopt the real conversation id once hook/status line recorded it."""
+        if self.current_framework == "antigravity" and os.environ.get(
+            "ANTIGRAVITY_CONVERSATION_ID"
+        ):
+            # Per-conversation env var is authoritative and avoids PID collisions
+            # when multiple Antigravity IDE/App chats share one `agy` process.
+            return
         names = procmap.NAMES.get(self.current_framework)
         if not names:
             return
