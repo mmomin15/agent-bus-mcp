@@ -170,7 +170,20 @@ class ClaudeDoorbell(FileTouchDoorbell):
         )
 
         uds_error: Optional[str] = None
-        if sock_path and os.path.exists(sock_path):
+        has_live_sock = bool(sock_path and os.path.exists(sock_path))
+        cli_target = ("uds:%s" % sock_path) if has_live_sock else peer_name
+
+        # When no UDS auth token is present (e.g. a non-Claude sender reading
+        # ~/.claude/sessions/<pid>.json), Claude's peer socket may silently drop
+        # unauthenticated raw JSON frames. Prefer the sanctioned `claude -p`
+        # SendMessage relay first in that case.
+        if not token and cli_target:
+            cli_res = _send_via_claude_cli(cli_target, payload)
+            if cli_res.pushed:
+                return cli_res
+            uds_error = cli_res.error
+
+        if has_live_sock:
             try:
                 conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 conn.settimeout(3.0)
@@ -195,8 +208,7 @@ class ClaudeDoorbell(FileTouchDoorbell):
             except Exception as exc:  # socket errors are numerous; report, don't crash
                 uds_error = "uds delivery failed: %s" % exc
 
-        cli_target = ("uds:%s" % sock_path) if (sock_path and os.path.exists(sock_path)) else peer_name
-        if cli_target:
+        if token and cli_target:
             cli_res = _send_via_claude_cli(cli_target, payload)
             if cli_res.pushed:
                 return cli_res

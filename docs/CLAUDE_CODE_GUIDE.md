@@ -90,8 +90,21 @@ CLAUDE_CODE_MESSAGING_SOCKET=/run/user/1000/cc-socks/<pid>.sock
 CLAUDE_CODE_MESSAGING_TOKEN=...
 ```
 
-The driver writes the durable file doorbell first, then attempts the UDS. The
-receipt tells you which happened:
+The driver writes the durable file doorbell first, then resolves the target
+session from `doorbell_target`, `CLAUDE_CODE_MESSAGING_SOCKET`, or
+`~/.claude/sessions/<pid>.json`.
+
+- When both a live socket and `CLAUDE_CODE_MESSAGING_TOKEN` are present, it
+  attempts fast UDS delivery (`method="uds"`), falling back to a one-shot
+  `claude -p --model haiku --allowedTools ToolSearch,SendMessage` relay
+  (`method="claude-cli"`) on error.
+- When no UDS token is present (for example, a non-Claude sender such as
+  Antigravity messaging a live Claude panel), it prefers `claude-cli` directly
+  so Claude's native peer-protocol authentication is used. Set
+  `AGENT_BUS_CLAUDE_CLI_FALLBACK=0` to disable the CLI relay or
+  `AGENT_BUS_CLAUDE_RELAY_MODEL=<model>` to override the relay model.
+
+The receipt tells you which path succeeded:
 
 ```json
 {
@@ -101,7 +114,7 @@ receipt tells you which happened:
 ```
 
 `pushed=false` with `method="file"` means the message is safely stored but the
-live session was not woken (for example, no socket was available).
+live session was not woken (for example, no socket or CLI was available).
 
 ## Receiving: lifecycle hooks
 

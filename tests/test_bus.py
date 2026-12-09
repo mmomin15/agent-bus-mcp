@@ -1421,3 +1421,42 @@ def test_claude_doorbell_falls_back_to_cli_relay(tmp_path, monkeypatch):
     assert calls and calls[0][0] == "/usr/local/bin/claude"
     assert "--allowedTools" in calls[0] and "ToolSearch,SendMessage" in calls[0]
     assert "modeling-e1" in calls[0][2]
+
+
+def test_claude_doorbell_prefers_cli_when_uds_token_missing(tmp_path, monkeypatch):
+    import subprocess
+    import tempfile
+
+    from agent_bus.doorbells import claude as cl
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    with tempfile.TemporaryDirectory(prefix="ab-", dir="/tmp") as short_dir:
+        sock_path = str(Path(short_dir) / "c.sock")
+        server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server_sock.bind(sock_path)
+        server_sock.listen(1)
+        try:
+            calls = []
+            monkeypatch.setattr(cl.shutil, "which", lambda n: "/usr/local/bin/claude")
+
+            def fake_run(cmd, **kw):
+                calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, stdout="sent", stderr="")
+
+            monkeypatch.setattr(cl.subprocess, "run", fake_run)
+            res = cl.ClaudeDoorbell().ring(
+                {
+                    "agent_id": "author",
+                    "framework": "claude-code",
+                    "doorbell_type": "claude",
+                    "doorbell_target": json.dumps({"socket": sock_path}),
+                    "from_agent": "reviewer",
+                    "topic": "review",
+                    "message_id": "m10",
+                },
+                "Unauthenticated socket should prefer CLI relay",
+            )
+            assert res.ok is True and res.pushed is True and res.method == "claude-cli"
+            assert calls and ("uds:%s" % sock_path) in calls[0][2]
+        finally:
+            server_sock.close()

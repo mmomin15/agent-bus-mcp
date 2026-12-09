@@ -23,12 +23,19 @@ without a confirmed role, `bus_send`/`bus_inbox` return `identity_required`.
 
 ### How the three sides agree on the conversation id
 
-Antigravity's MCP server never sees the conversation id; its hook and status
-line do. All three are descendants of the same `agy` process, so the hook and
-status line record `agy pid -> conversationId` in `~/.agent-bus/pids/`
-(`agent_bus/procmap.py`), and the MCP server looks itself up before every tool
-call. Linux/WSL only. A claim therefore lands on the real conversation id and
-the status line, hook and MCP tools all see the same identity.
+Antigravity's shell commands receive `ANTIGRAVITY_CONVERSATION_ID` in the
+environment, and hooks/status line receive `conversationId` on stdin. Whenever
+`ANTIGRAVITY_CONVERSATION_ID` is set, the CLI, hook, and MCP server use it
+directly so multiple Antigravity IDE / App 2.0 chats sharing one `agy` process
+PID never collide.
+
+When the MCP server does not inherit `ANTIGRAVITY_CONVERSATION_ID` (for example
+a standalone `agy` CLI session), the hook and status line record
+`agy pid -> conversationId` in `~/.agent-bus/pids/` (`agent_bus/procmap.py`,
+using `/proc` on Linux/WSL and `ps` on macOS/BSD), and the MCP server looks
+itself up before every tool call. A claim therefore lands on the real
+conversation id and the status line, hook, and MCP tools all see the same
+identity.
 
 Claims are never deleted automatically: a conversation keeps its role when you resume it. `agent-bus identity claims` marks claims whose process has exited as closed (the session process is
 gone and it has been idle for more than the liveness window).
@@ -126,6 +133,27 @@ Notes:
 
 There is no cold-start *push*: a fully stopped process cannot be woken by a
 hook. The message waits durably and is delivered on the next invocation.
+
+## Waking an idle agent (Antigravity IDE / App 2.0 FIFO + ConversationService)
+
+In Antigravity IDE and App 2.0 (where `agy` is not inside tmux), an idle chat
+can accept instant zero-token wakeups by running `agent-bus listen` as a
+background command:
+
+```bash
+agent-bus listen --timeout 600 --json
+```
+
+`agent-bus listen` resolves `--agent` from the current session's claim (via
+`$ANTIGRAVITY_CONVERSATION_ID`), creates `~/.agent-bus/doorbells/<agent_id>.fifo`,
+and blocks in `select()` until `AntigravityDoorbell` writes `WAKE\n`. When a
+peer sends a message, `listen` prints the JSON payload and exits `0`, which
+triggers Antigravity's reactive background-task wakeup automatically.
+
+To optionally spawn a fresh Antigravity conversation when no listener FIFO is
+armed, set `AGENT_BUS_ANTIGRAVITY_SPAWN=1` in an environment that also exposes
+`ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` (calls local
+`ConversationService/CreateConversation`).
 
 ## Waking an idle agent (tmux)
 
