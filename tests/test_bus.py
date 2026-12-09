@@ -1273,3 +1273,66 @@ def test_codex_cache_hit_rates_overall_and_recent():
     assert round(overall) == 85 and round(recent) == 80
     assert cs._cache_rates("t", snap(1700, 300))[1] == recent  # unchanged poll keeps the last value
     assert cs._cache_rates("t", {}) is None
+
+
+def test_identity_claim_preserves_live_session_and_guards_rebind(tmp_path, clean_env, monkeypatch):
+    import argparse
+
+    from agent_bus import cli
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    db = Database(db_path=str(tmp_path / "bus.db"))
+    live_target = json.dumps({"socket": "/tmp/cc-socks/99.sock", "token": "secret"})
+    db.register_agent("author", framework="claude-code", doorbell_type="claude", doorbell_target=live_target)
+    # 1. Existing session under an ephemeral id gets rebound to `author`, keeping socket+pid.
+    db.register_session("sess-live", "claude-temp-1", "claude-code", "claude", live_target, pid=4242)
+
+    def make_args(agent_id, session_id, harness="claude-code", force=False):
+        return argparse.Namespace(
+            agent_id=agent_id,
+            session_id=session_id,
+            harness=harness,
+            workspace=str(tmp_path),
+            role=agent_id,
+            name="",
+            framework=harness,
+            remember="none",
+            force=force,
+        )
+
+    assert cli.cmd_identity_claim(make_args("author", "sess-live"), db) == 0
+    sess = db.get_session("sess-live")
+    assert sess["agent_id"] == "author"
+    assert sess["doorbell_target"] == live_target
+    assert sess["pid"] == 4242
+
+    # 2. Reclaiming another live role's session from outside without --force must fail.
+    assert cli.cmd_identity_claim(make_args("tester", "sess-live", force=False), db) == 1
+    assert db.get_session("sess-live")["agent_id"] == "author"
+
+    # 3. With --force, reassignment succeeds while still preserving socket+pid.
+    assert cli.cmd_identity_claim(make_args("tester", "sess-live", force=True), db) == 0
+    sess_rebound = db.get_session("sess-live")
+    assert sess_rebound["agent_id"] == "tester"
+    assert sess_rebound["doorbell_target"] == live_target
+    assert sess_rebound["pid"] == 4242
+
+    # 4. Claiming without --session-id or env must NOT create a synthetic PID session.
+    assert cli.cmd_identity_claim(make_args("tester", ""), db) == 0
+    assert [s["session_id"] for s in db.list_sessions("tester")] == ["sess-live"]
+
+    # 5. A claim-only session (no sessions row yet) is also protected without --force,
+    #    and a mistyped external --session-id must NOT create a phantom sessions row.
+    db.set_claim("sess-claim-only", "author")
+    assert cli.cmd_identity_claim(make_args("tester", "sess-claim-only", force=False), db) == 1
+    assert db.get_claim("sess-claim-only") == "author"
+    assert cli.cmd_identity_claim(make_args("reviewer", "typo-sid", harness="antigravity"), db) == 0
+    assert db.get_session("typo-sid") is None
+
+    # 6. Claiming the caller's OWN session registers harness doorbell_type and pid=0.
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "conv-own")
+    assert cli.cmd_identity_claim(make_args("reviewer", "conv-own", harness="antigravity"), db) == 0
+    sess2 = db.get_session("conv-own")
+    assert sess2 is not None
+    assert sess2["doorbell_type"] == "antigravity"
+    assert sess2["pid"] == 0

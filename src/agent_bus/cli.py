@@ -9,7 +9,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 _current_dir = Path(__file__).resolve().parent
 _src_dir = _current_dir.parent
@@ -256,18 +256,35 @@ def _detect_harness() -> str:
     return "generic"
 
 
-def _default_session_id(harness: str) -> str:
+def _env_session_id(harness: str) -> Optional[str]:
+    """Return the real session id from harness env vars, or None if absent."""
     harness = (harness or "").lower()
     if harness in ("claude", "claude-code"):
-        return os.environ.get("CLAUDE_CODE_SESSION_ID") or "claude-%x" % os.getpid()
+        return os.environ.get("CLAUDE_CODE_SESSION_ID") or None
     if harness == "antigravity":
-        return os.environ.get("AGY_SESSION_ID") or "antigravity-%x" % os.getpid()
+        return (
+            os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+            or os.environ.get("AGY_SESSION_ID")
+            or None
+        )
     if harness == "dsh":
-        return os.environ.get("DSH_SESSION_ID") or "dsh-%x" % os.getpid()
+        return os.environ.get("DSH_SESSION_ID") or None
     if harness == "codex":
-        return os.environ.get("CODEX_SESSION_ID") or "codex-%x" % os.getpid()
+        return os.environ.get("CODEX_SESSION_ID") or None
     if harness == "cursor":
-        return os.environ.get("CURSOR_SESSION_ID") or "cursor-%x" % os.getpid()
+        return os.environ.get("CURSOR_SESSION_ID") or None
+    return None
+
+
+def _default_session_id(harness: str) -> str:
+    env_sid = _env_session_id(harness)
+    if env_sid:
+        return env_sid
+    harness = (harness or "").lower()
+    if harness in ("claude", "claude-code"):
+        return "claude-%x" % os.getpid()
+    if harness in ("antigravity", "dsh", "codex", "cursor"):
+        return "%s-%x" % (harness, os.getpid())
     return "generic-%x" % os.getpid()
 
 
@@ -376,19 +393,71 @@ def cmd_identity_claim(args: argparse.Namespace, db: Database) -> int:
     if not _require_registered_role(db, agent_id):
         return 1
 
-    session_id = args.session_id or _default_session_id(harness)
+    own_env_sid = _env_session_id(harness)
+    explicit_or_env_sid = (args.session_id or "").strip() or own_env_sid
+    session_id = explicit_or_env_sid or _default_session_id(harness)
+    is_own_session = bool(own_env_sid and session_id == own_env_sid)
+
+    existing_sess = db.get_session(session_id) if explicit_or_env_sid else None
+    existing_claim = db.get_claim(session_id) if explicit_or_env_sid else None
+    owners = []
+    if existing_sess and existing_sess.get("agent_id"):
+        owners.append(str(existing_sess["agent_id"]))
+    if existing_claim:
+        owners.append(str(existing_claim))
+    conflict_owner = next(
+        (
+            owner
+            for owner in owners
+            if owner != agent_id and db.get_role(owner) is not None
+        ),
+        None,
+    )
+    if conflict_owner and not is_own_session and not getattr(args, "force", False):
+        print(
+            "Session '%s' is already bound to role '%s'; pass --force to reassign it."
+            % (session_id, conflict_owner),
+            file=sys.stderr,
+        )
+        return 1
+
     db.set_claim(session_id, agent_id)
 
+    effective_fw = args.framework or harness
+    doorbell_type = (
+        "claude"
+        if effective_fw in ("claude", "claude-code")
+        else effective_fw
+        if effective_fw in ("antigravity", "dsh", "codex", "cursor")
+        else "file"
+    )
+    doorbell_target = str(
+        Path.home() / ".agent-bus" / "doorbells" / ("%s.bell" % agent_id)
+    )
     if args.name or args.framework:
         identity.set_identity(agent_id, args.name, agent_id, args.framework)
     if not db.get_agent(agent_id):
         db.register_agent(
             agent_id,
-            framework=args.framework or harness,
+            framework=effective_fw,
+            doorbell_type=doorbell_type,
+            doorbell_target=doorbell_target,
             display_name=args.name or None,
             role=args.role or None,
             ephemeral=False,
         )
+    if explicit_or_env_sid:
+        if existing_sess is not None:
+            db.rebind_session_agent(session_id, agent_id)
+        elif is_own_session and effective_fw != "generic":
+            db.register_session(
+                session_id=session_id,
+                agent_id=agent_id,
+                harness=effective_fw,
+                doorbell_type=doorbell_type,
+                doorbell_target=doorbell_target,
+                pid=0,
+            )
 
     if args.remember == "workspace":
         path = identity.use_in_workspace(agent_id, workspace)
@@ -832,6 +901,9 @@ def main() -> None:
     p_iclaim.add_argument("--framework", default="")
     p_iclaim.add_argument(
         "--remember", choices=["none", "workspace", "global"], default="none"
+    )
+    p_iclaim.add_argument(
+        "--force", action="store_true", help="Reassign a session already bound to another role"
     )
     ident_sub.add_parser("claims", help="List per-session identity claims")
     p_unclaim = ident_sub.add_parser("unclaim", help="Remove per-session identity claims")
