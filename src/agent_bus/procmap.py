@@ -3,13 +3,14 @@
 Antigravity's MCP server never sees the conversation id, while its hooks and
 status line do. All three are descendants of the same ``agy`` process, so the
 hook/status line record ``agy pid -> conversation id`` and the MCP server
-looks itself up. Linux/WSL only (/proc); elsewhere every call is a no-op.
+looks itself up. Uses ``/proc`` on Linux/WSL and falls back to ``ps`` on macOS/BSD.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import subprocess
 from pathlib import Path
 from typing import Optional, Sequence, Tuple
 
@@ -18,8 +19,8 @@ PIDS_DIR = Path.home() / ".agent-bus" / "pids"
 NAMES = {"antigravity": "agy", "codex": "codex"}
 
 
-def _proc_info(pid: int) -> Optional[Tuple[int, str, str]]:
-    """Return (ppid, starttime, comm) for ``pid`` or None."""
+def _proc_info_procfs(pid: int) -> Optional[Tuple[int, str, str]]:
+    """Read (ppid, starttime, comm) from Linux /proc/<pid>/stat."""
     try:
         raw = Path("/proc/%d/stat" % pid).read_text()
         comm = raw[raw.index("(") + 1 : raw.rindex(")")]
@@ -27,6 +28,40 @@ def _proc_info(pid: int) -> Optional[Tuple[int, str, str]]:
         return int(rest[1]), rest[19], comm
     except (OSError, ValueError, IndexError):
         return None
+
+
+def _proc_info_ps(pid: int) -> Optional[Tuple[int, str, str]]:
+    """Read (ppid, starttime, comm) via POSIX/BSD ``ps`` (macOS fallback)."""
+    env = dict(os.environ)
+    env["LC_ALL"] = "C"
+    env["TZ"] = "UTC"
+    try:
+        out = subprocess.check_output(
+            ["ps", "-ww", "-p", str(pid), "-o", "ppid=,lstart=,comm="],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            env=env,
+            timeout=2.0,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not out:
+        return None
+    parts = out.split(None, 6)
+    if len(parts) < 7 or not parts[0].isdigit():
+        return None
+    ppid = int(parts[0])
+    # lstart under LC_ALL=C / TZ=UTC is 5 whitespace-separated fields.
+    start = " ".join(parts[1:6])
+    comm = Path(parts[6].strip()).name
+    return ppid, start, comm
+
+
+def _proc_info(pid: int) -> Optional[Tuple[int, str, str]]:
+    """Return (ppid, starttime, comm) for ``pid`` or None."""
+    if Path("/proc/self/stat").is_file():
+        return _proc_info_procfs(pid)
+    return _proc_info_ps(pid)
 
 
 def harness_pid(names: Sequence[str] = ("agy",), start: Optional[int] = None) -> Optional[int]:

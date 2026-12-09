@@ -1273,3 +1273,21 @@ def test_codex_cache_hit_rates_overall_and_recent():
     assert round(overall) == 85 and round(recent) == 80
     assert cs._cache_rates("t", snap(1700, 300))[1] == recent  # unchanged poll keeps the last value
     assert cs._cache_rates("t", {}) is None
+
+
+def test_proc_info_ps_uses_utc_c_locale_and_wide_output(monkeypatch):
+    from agent_bus import procmap
+
+    captured = {}
+
+    def fake_check_output(cmd, **kw):
+        captured["cmd"] = cmd
+        captured["env"] = kw.get("env", {})
+        return "  123 Mon Dec  8 21:00:00 2026 /Applications/Antigravity.app/Contents/MacOS/agy\n"
+
+    monkeypatch.setattr(procmap.subprocess, "check_output", fake_check_output)
+    info = procmap._proc_info_ps(999)
+    assert info == (123, "Mon Dec 8 21:00:00 2026", "agy")
+    assert "-ww" in captured["cmd"]
+    assert captured["env"].get("LC_ALL") == "C"
+    assert captured["env"].get("TZ") == "UTC"
