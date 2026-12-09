@@ -78,7 +78,8 @@ import sys
 
 path, label, python_bin, lib_dir = sys.argv[1:5]
 with open(path, "r", encoding="utf-8") as fh:
-    data = json.load(fh)
+    raw = fh.read().strip()
+data = json.loads(raw) if raw else {}
 servers = data.setdefault("mcpServers", {})
 servers["agent-bus"] = {
     "command": python_bin,
