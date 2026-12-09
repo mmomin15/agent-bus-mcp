@@ -1722,9 +1722,11 @@ def test_auto_signin_antigravity_and_claude_addresses(tmp_path, monkeypatch, cap
 
 
 def test_role_takeover_stale_and_join_live_with_force(temp_db, monkeypatch):
-    # Stale holder of `reviewer` (old last_seen, pid=0).
+    import os
+
+    # Stale holder of `reviewer` (old last_seen, even with live shared agy PID).
     temp_db.register_session(
-        "old-chat-1111", "reviewer", "antigravity", "antigravity", pid=0, chat_address="gemini-oldchat1"
+        "old-chat-1111", "reviewer", "antigravity", "antigravity", pid=os.getpid(), chat_address="gemini-oldchat1"
     )
     temp_db.claim_role("old-chat-1111", "reviewer", "gemini-oldchat1")
     with temp_db.get_connection() as conn:

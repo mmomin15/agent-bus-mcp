@@ -725,9 +725,13 @@ class Database:
             return True
         host = sess.get("host")
         if host in (None, "", socket.gethostname()):
-            pid = sess.get("pid")
-            if pid and _pid_alive(int(pid)):
-                return True
+            # Antigravity conversations share the host app's PID, so a live
+            # PID does not mean a specific closed chat is still open; rely on
+            # last_seen TTL for Antigravity sessions.
+            if sess.get("harness") != "antigravity":
+                pid = sess.get("pid")
+                if pid and _pid_alive(int(pid)):
+                    return True
             if procmap.find_by_session(session_id):
                 return True
         return False
