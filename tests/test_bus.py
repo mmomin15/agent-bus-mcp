@@ -48,21 +48,36 @@ def temp_db():
         yield Database(Path(tmpdir) / "test_bus.db")
 
 
-@pytest.fixture
-def clean_env(tmp_path, monkeypatch):
-    """Detach tests from the real Claude/DSH/Codex environment."""
+@pytest.fixture(autouse=True)
+def _isolate_live_system(tmp_path, monkeypatch):
+    """Prevent any test from touching live ~/.agent-bus or live harness sockets."""
+    import agent_bus.identity as identity_mod
+    from agent_bus import procmap
+
     for key in list(__import__("os").environ):
         if key.startswith(("CLAUDE_", "AGENT_BUS_", "DSH_", "ANTIGRAVITY", "SUPERCONDUCTOR_", "CODEX_")):
             monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(security, "TOKEN_DIR", tmp_path / "tokens")
-    import agent_bus.identity as identity_mod
-
     monkeypatch.setattr(identity_mod, "GLOBAL_CONFIG", tmp_path / "identity.json")
-    # Keep the developer's real workspace binding out of the test.
+    monkeypatch.setattr(procmap, "PIDS_DIR", tmp_path / "pids")
+    yield
+
+
+@pytest.fixture
+def clean_env(tmp_path, monkeypatch):
+    """Detach tests from the developer workspace and relax the identity gate."""
     monkeypatch.chdir(tmp_path)
-    # Most tests exercise transport, not the identity gate.
     monkeypatch.setenv("AGENT_BUS_IDENTITY_POLICY", "optional")
     yield
+
+
+def _short_sock_dir():
+    """Return a short temp directory safe for macOS's 104-byte AF_UNIX path limit."""
+    base = tempfile.gettempdir()
+    if len(base) > 60 and Path("/tmp").is_dir():
+        base = "/tmp"
+    return tempfile.TemporaryDirectory(prefix="ab-", dir=base)
 
 
 # ---------------------------------------------------------------- schema
@@ -268,52 +283,97 @@ def test_file_doorbell_reports_durable_not_pushed(tmp_path, monkeypatch):
 
 
 def test_claude_uds_delivery_and_fence(tmp_path):
-    sock_path = str(tmp_path / "claude.sock")
-    token = "tok-test"
-    received = []
-    ready = threading.Event()
+    with _short_sock_dir() as short_dir:
+        sock_path = str(Path(short_dir) / "c.sock")
+        token = "tok-test"
+        received = []
+        ready = threading.Event()
 
-    def server():
+        def server():
+            server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            server_sock.bind(sock_path)
+            server_sock.listen(1)
+            ready.set()
+            conn, _ = server_sock.accept()
+            with conn.makefile("r") as fh:
+                for line in fh:
+                    received.append(line.strip())
+            conn.close()
+            server_sock.close()
+
+        thread = threading.Thread(target=server, daemon=True)
+        thread.start()
+        ready.wait(timeout=2.0)
+
+        doorbell = ClaudeDoorbell()
+        result = doorbell.ring(
+            {
+                "agent_id": "claude-a",
+                "framework": "claude-code",
+                "doorbell_type": "claude",
+                "doorbell_target": json.dumps({"socket": sock_path, "token": token}),
+                "from_agent": "codex-b",
+                "topic": "task",
+                "message_id": "m1",
+                "trust": TRUST_UNVERIFIED,
+                "sender_verified": False,
+            },
+            "Please inspect PR #12",
+        )
+        thread.join(timeout=2.0)
+
+        assert result.ok is True
+        assert result.pushed is True
+        assert result.method == "uds"
+        assert json.loads(received[0]) == {"type": "auth", "token": token}
+        frame = json.loads(received[1])
+        assert frame["type"] == "user"
+        assert "BEGIN AGENT-BUS PEER MESSAGE" in frame["message"]["content"]
+        assert "Please inspect PR #12" in frame["message"]["content"]
+
+
+def test_claude_doorbell_never_misroutes_or_pushes_without_token(tmp_path, monkeypatch):
+    with _short_sock_dir() as short_dir:
+        sock_path = str(Path(short_dir) / "c.sock")
         server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         server_sock.bind(sock_path)
         server_sock.listen(1)
-        ready.set()
-        conn, _ = server_sock.accept()
-        with conn.makefile("r") as fh:
-            for line in fh:
-                received.append(line.strip())
-        conn.close()
-        server_sock.close()
+        try:
+            # 1. Socket without a token must stay file-only (never claim uds push).
+            res_notok = ClaudeDoorbell().ring(
+                {
+                    "agent_id": "author",
+                    "framework": "claude-code",
+                    "doorbell_type": "claude",
+                    "doorbell_target": json.dumps({"socket": sock_path}),
+                    "from_agent": "reviewer",
+                    "topic": "review",
+                    "message_id": "m2",
+                },
+                "no token",
+            )
+            assert res_notok.ok is True and res_notok.pushed is False and res_notok.method == "file"
 
-    thread = threading.Thread(target=server, daemon=True)
-    thread.start()
-    ready.wait(timeout=2.0)
-
-    doorbell = ClaudeDoorbell()
-    result = doorbell.ring(
-        {
-            "agent_id": "claude-a",
-            "framework": "claude-code",
-            "doorbell_type": "claude",
-            "doorbell_target": json.dumps({"socket": sock_path, "token": token}),
-            "from_agent": "codex-b",
-            "topic": "task",
-            "message_id": "m1",
-            "trust": TRUST_UNVERIFIED,
-            "sender_verified": False,
-        },
-        "Please inspect PR #12",
-    )
-    thread.join(timeout=2.0)
-
-    assert result.ok is True
-    assert result.pushed is True
-    assert result.method == "uds"
-    assert json.loads(received[0]) == {"type": "auth", "token": token}
-    frame = json.loads(received[1])
-    assert frame["type"] == "user"
-    assert "BEGIN AGENT-BUS PEER MESSAGE" in frame["message"]["content"]
-    assert "Please inspect PR #12" in frame["message"]["content"]
+            # 2. A Claude sender must NOT misroute a message for a different session to its own socket.
+            monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "sender-sess")
+            monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", sock_path)
+            monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", "sender-tok")
+            res_other = ClaudeDoorbell().ring(
+                {
+                    "agent_id": "author",
+                    "framework": "claude-code",
+                    "doorbell_type": "claude",
+                    "session_id": "other-recipient-sess",
+                    "doorbell_target": str(tmp_path / "author.bell"),
+                    "from_agent": "reviewer",
+                    "topic": "review",
+                    "message_id": "m3",
+                },
+                "wrong session",
+            )
+            assert res_other.ok is True and res_other.pushed is False and res_other.method == "file"
+        finally:
+            server_sock.close()
 
 
 def test_claude_without_socket_falls_back_to_file(tmp_path, monkeypatch):

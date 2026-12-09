@@ -5,7 +5,9 @@ Claude Code exposes a native cross-session messaging socket through
 is private and version-sensitive, so this driver:
 
 1. always writes the durable file doorbell first, then
-2. tries the native UDS for an active wakeup, and
+2. tries the native authenticated UDS only when both a live socket and token
+   are explicitly bound to the target session (never guessing another session's
+   socket), and
 3. reports honestly whether the push succeeded.
 """
 
@@ -14,10 +16,9 @@ from __future__ import annotations
 import json
 import os
 import socket
-from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
-from ..platform_info import HAS_AF_UNIX, socket_search_dirs
+from ..platform_info import HAS_AF_UNIX
 from ..security import fence_peer_message
 from .base import DoorbellResult
 from .file_touch import FileTouchDoorbell
@@ -44,6 +45,13 @@ class ClaudeDoorbell(FileTouchDoorbell):
                 method="file",
                 error="no live Claude messaging socket",
             )
+        if not token:
+            return DoorbellResult(
+                ok=base.ok,
+                pushed=False,
+                method="file",
+                error="no Claude messaging token for target socket",
+            )
 
         try:
             payload = fence_peer_message(
@@ -60,12 +68,11 @@ class ClaudeDoorbell(FileTouchDoorbell):
             conn.settimeout(3.0)
             conn.connect(sock_path)
             try:
-                if token:
-                    conn.sendall(
-                        (json.dumps({"type": "auth", "token": token}) + "\n").encode(
-                            "utf-8"
-                        )
+                conn.sendall(
+                    (json.dumps({"type": "auth", "token": token}) + "\n").encode(
+                        "utf-8"
                     )
+                )
                 frame = {
                     "type": "user",
                     "message": {"role": "user", "content": payload},
@@ -91,7 +98,13 @@ class ClaudeDoorbell(FileTouchDoorbell):
             if text.startswith("{"):
                 try:
                     data = json.loads(text)
-                    return data.get("socket"), data.get("token")
+                    if isinstance(data, dict):
+                        sock = data.get("socket")
+                        tok = data.get("token")
+                        return (
+                            str(sock) if sock else None,
+                            str(tok) if tok else None,
+                        )
                 except (ValueError, TypeError):
                     pass
             if text.endswith(".sock") and os.path.exists(text):
@@ -101,9 +114,8 @@ class ClaudeDoorbell(FileTouchDoorbell):
                     return text, env_token
                 return text, None
 
-        # The caller's own socket is only a valid fallback when the recipient
-        # really is a Claude session. Otherwise a generic agent whose name
-        # happens to contain "claude" would receive into the sender's session.
+        # Only use the caller's own env socket when the recipient is an
+        # explicit Claude session whose session_id matches CLAUDE_CODE_SESSION_ID.
         framework = str(agent_info.get("framework") or "").lower()
         doorbell_type = str(agent_info.get("doorbell_type") or "").lower()
         explicit_claude = "claude" in framework or doorbell_type in (
@@ -113,28 +125,11 @@ class ClaudeDoorbell(FileTouchDoorbell):
         if not explicit_claude:
             return None, None
 
+        recipient_sid = str(agent_info.get("session_id") or "").strip()
+        env_sid = (os.environ.get("CLAUDE_CODE_SESSION_ID") or "").strip()
         env_sock = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET")
         env_token = os.environ.get("CLAUDE_CODE_MESSAGING_TOKEN")
-        if env_sock and os.path.exists(env_sock):
+        if recipient_sid and env_sid and recipient_sid == env_sid and env_sock and os.path.exists(env_sock):
             return env_sock, env_token
-
-        # Probe known socket directories, newest first.
-        for directory in socket_search_dirs():
-            if not directory.exists():
-                continue
-            sockets = sorted(
-                directory.glob("*.sock"),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
-            for path in sockets:
-                try:
-                    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                    probe.settimeout(0.5)
-                    probe.connect(str(path))
-                    probe.close()
-                    return str(path), env_token
-                except OSError:
-                    continue
 
         return None, None

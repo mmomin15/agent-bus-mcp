@@ -90,8 +90,12 @@ CLAUDE_CODE_MESSAGING_SOCKET=/run/user/1000/cc-socks/<pid>.sock
 CLAUDE_CODE_MESSAGING_TOKEN=...
 ```
 
-The driver writes the durable file doorbell first, then attempts the UDS. The
-receipt tells you which happened:
+The driver writes the durable file doorbell first, then attempts the UDS only
+when both a live socket and auth token are bound to that target session (it
+never guesses another session's socket). Sockets without a token or sessions
+with only a `.bell` target stay on durable file delivery (`method="file"`,
+`pushed=false`) until the recipient's next turn. The receipt tells you which
+happened:
 
 ```json
 {
