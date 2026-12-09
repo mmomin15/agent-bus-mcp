@@ -16,12 +16,10 @@ agent-bus 是本机的“邮局”。不同的 agent（Claude Code、Antigravity
 
 ## 三条铁律
 
-1. **角色必须是基盘里已注册的**（`author` `reviewer` `tester` `maintainer` …）。
-   不能自己编；想要新角色，必须由人类先注册，并且必须带图标。
-2. **新对话默认没有身份。** 工作区里的 `.agent-bus/identity` 只是“建议”，
-   必须由用户点头确认（claim）这个对话才能收发。
-3. **没确认身份就不能通信。** 被拒绝时返回 `identity_required`，
-   此时应当**询问用户**该用哪个角色，不要自己替用户选。
+1. **自动登录（默认 `AGENT_BUS_IDENTITY_POLICY=auto`）。** 每个新对话启动时自动获得自己的专属地址（Antigravity 为 `gemini-<会话ID前8位>`，Claude 为 `claude-<项目>-<前8位>`），无需人工审批即可收发消息。
+2. **角色必须是基盘里已注册的**（`author` `reviewer` `tester` `maintainer` …）。
+   如果角色空闲或原持有者已关闭（stale），新对话可直接接管该角色并继承其未读消息；如果已有在线对话持有该角色，新对话会作为**第二个成员加入角色组**（不抢占原持有者；需强制接管时传 `force=true` / `--force`）。
+3. **角色组路由。** 发往角色的消息默认路由给一个在线成员（优先无未读消息者，其次最久未被分配者）；传 `fanout="all"` 可向该角色的所有在线成员各发一份。成员仍可通过自身专属地址（如 `gemini-<前8位>`）直接私信。`bus_list_roles` 会列出每个角色的成员及其在线状态。
 
 ## 怎么调用（所有 harness 通用）
 

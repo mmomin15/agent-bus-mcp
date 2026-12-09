@@ -183,6 +183,7 @@ def ensure_agent(
     harness: str,
     doorbell_type: str,
     doorbell_target: str,
+    chat_address: str = "",
 ) -> None:
     if not db.get_agent(ident.agent_id):
         db.register_agent(
@@ -194,15 +195,29 @@ def ensure_agent(
             role=ident.role or None,
             ephemeral=ident.ephemeral,
         )
+    if chat_address and chat_address != ident.agent_id and not db.get_agent(chat_address):
+        db.register_agent(
+            chat_address,
+            harness,
+            doorbell_type,
+            doorbell_target,
+            ephemeral=True,
+        )
 
-    # The hook itself exits immediately; record the harness process so claim
-    # liveness checks mean something (0 = unknown, keep the stored pid).
-    try:
-        from agent_bus import procmap
-
-        harness_pid = procmap.harness_pid(("claude", "agy", "codex")) or 0
-    except Exception:
+    # For Antigravity IDE/App, all chats share one `agy` PID, so recording
+    # agy's PID would keep closed chats looking alive forever. Use pid=0 there
+    # so liveness tracks heartbeat / TTL.
+    if harness == "antigravity" and (
+        os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or session_id
+    ):
         harness_pid = 0
+    else:
+        try:
+            from agent_bus import procmap
+
+            harness_pid = procmap.harness_pid(("claude", "agy", "codex")) or 0
+        except Exception:
+            harness_pid = 0
     db.register_session(
         session_id,
         ident.agent_id,
@@ -210,8 +225,11 @@ def ensure_agent(
         doorbell_type,
         doorbell_target,
         pid=harness_pid,
+        chat_address=chat_address,
     )
     db.heartbeat(ident.agent_id, session_id)
+    if chat_address and chat_address != ident.agent_id:
+        db.heartbeat(chat_address, None)
 
     token = load_token(ident.agent_id)
     if not token or not db.verify_sender(ident.agent_id, token):
@@ -314,6 +332,7 @@ def main() -> None:
             except Exception:
                 pass
         cwd = payload.get("cwd") or os.getcwd()
+        chat_addr = identity.chat_address(harness, session_id, cwd)
         claimed = db.get_claim(session_id)
         ident = identity.resolve_claimed(
             harness,
@@ -322,18 +341,22 @@ def main() -> None:
             claimed_agent_id=claimed,
             role_lookup=db.get_role,
         )
-        if (os.environ.get("AGENT_BUS_IDENTITY_POLICY") or "required").lower() == "required":
+        policy = (os.environ.get("AGENT_BUS_IDENTITY_POLICY") or "auto").lower()
+        if policy == "required":
             ident = identity.enforce_registered(
                 ident, db.get_role(ident.agent_id), harness, session_id, cwd
             )
         doorbell_type, doorbell_target = doorbell_for(harness, ident.agent_id)
 
-        ensure_agent(db, ident, session_id, harness, doorbell_type, doorbell_target)
+        ensure_agent(
+            db, ident, session_id, harness, doorbell_type, doorbell_target, chat_address=chat_addr
+        )
 
-        # A new conversation starts unclaimed: a workspace/global binding is
-        # only a suggestion until the user confirms it. Say so once, at session
-        # start, and never pretend the agent can receive.
-        if ident.ephemeral:
+        # Under strict AGENT_BUS_IDENTITY_POLICY=required, warn unclaimed chats
+        # once at SessionStart and skip inbox draining. Under default "auto",
+        # every chat signs in with its own address (e.g. gemini-<first8>) and
+        # receives mail immediately with no approval prompt.
+        if policy == "required" and ident.ephemeral:
             suggested = (ident.metadata or {}).get("suggested_agent_id", "")
             bad_role = (ident.metadata or {}).get("unregistered_role", "")
             if event == "SessionStart":
@@ -402,8 +425,24 @@ def main() -> None:
             )
             return
 
+        # Drain unread mail for this chat's own address (and its claimed role
+        # if it is the sole live member of that role).
+        primary_addr = chat_addr or ident.agent_id
+        extra_addrs = [session_id]
+        if ident.agent_id != primary_addr:
+            if db.get_role(ident.agent_id):
+                live_members = [m for m in db.role_members(ident.agent_id) if m["live"]]
+                if len(live_members) <= 1:
+                    extra_addrs.append(ident.agent_id)
+            else:
+                extra_addrs.append(ident.agent_id)
+
         messages = db.fetch_inbox(
-            ident.agent_id, unread_only=True, mark_read=True, limit=20
+            primary_addr,
+            unread_only=True,
+            mark_read=True,
+            limit=20,
+            extra_addresses=extra_addrs,
         )
         text = format_messages(messages) if messages else ""
 

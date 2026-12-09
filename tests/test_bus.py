@@ -774,6 +774,7 @@ def test_hook_warns_when_identity_is_ephemeral(tmp_path, monkeypatch, capsys):
     import agent_bus.db as db_mod
 
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AGENT_BUS_IDENTITY_POLICY", "required")
     monkeypatch.setenv(
         "AGENT_BUS_LIB", str(Path(__file__).resolve().parent.parent / "src")
     )
@@ -840,12 +841,14 @@ def test_claim_applies_to_one_session_only(
 def test_set_identity_warns_when_role_already_claimed(
     temp_db, clean_env, monkeypatch
 ):
+    temp_db.register_session("other-session", "author", "generic")
     temp_db.set_claim("other-session", "author")
     server = MCPServer(db=temp_db)
     result = server._tool_bus_set_identity(
         {"agent_id": "author", "role": "author", "scope": "session"}
     )
     assert result["agent_id"] == "author"
+    assert result["action"] == "joined"
     assert any("other-session" in w for w in result.get("warnings", []))
 
 
@@ -1671,3 +1674,172 @@ def test_fifo_rejects_regular_file_and_ps_uses_utc_c_locale(tmp_path, monkeypatc
     assert "-ww" in captured_env["cmd"]
     assert captured_env["env"].get("LC_ALL") == "C"
     assert captured_env["env"].get("TZ") == "UTC"
+
+
+# ------------------------------------------------ auto sign-in & role groups
+def test_auto_signin_antigravity_and_claude_addresses(tmp_path, monkeypatch, capsys):
+    import io
+
+    import agent_bus.db as db_mod
+
+    db = Database(db_path=tmp_path / "bus.db")
+    monkeypatch.setattr(db_mod, "DEFAULT_DB_PATH", tmp_path / "bus.db")
+    monkeypatch.setenv("AGENT_BUS_LIB", str(Path(__file__).resolve().parent.parent / "src"))
+
+    # 1. Antigravity MCP server auto-signs in as gemini-<first 8> with no approval.
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "a1b2c3d4-1111-2222-3333-444455556666")
+    srv_ag = MCPServer(db=db)
+    who_ag = srv_ag._tool_bus_whoami({})
+    assert who_ag["agent_id"] == "gemini-a1b2c3d4"
+    assert who_ag["chat_address"] == "gemini-a1b2c3d4"
+    assert who_ag["can_message"] is True
+    assert who_ag["identity_policy"] == "auto"
+
+    # 2. Claude keeps its claude-<slug>-<first 8> address and also signs in automatically.
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID")
+    monkeypatch.setenv("AGENT_BUS_FRAMEWORK", "claude-code")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "deadbeef-9999-0000")
+    srv_cc = MCPServer(db=db)
+    who_cc = srv_cc._tool_bus_whoami({})
+    assert who_cc["agent_id"].startswith("claude-") and who_cc["agent_id"].endswith("deadbeef")
+    assert who_cc["can_message"] is True
+
+    # 3. Claude can immediately send to Antigravity's auto-assigned address; hook drains it.
+    sent = srv_cc._tool_bus_send({"to": "gemini-a1b2c3d4", "message": "hello auto"})
+    assert sent["status"] == STATUS_DELIVERED
+    assert sent["resolved_to"] == "gemini-a1b2c3d4"
+
+    hook = _load_hook_module()
+    payload = {
+        "hookEventName": "PreInvocation",
+        "conversationId": "a1b2c3d4-1111-2222-3333-444455556666",
+        "cwd": str(tmp_path),
+    }
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    hook.main()
+    out = json.loads(capsys.readouterr().out)
+    assert "hello auto" in out["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+
+def test_role_takeover_stale_and_join_live_with_force(temp_db, monkeypatch):
+    # Stale holder of `reviewer` (old last_seen, pid=0).
+    temp_db.register_session(
+        "old-chat-1111", "reviewer", "antigravity", "antigravity", pid=0, chat_address="gemini-oldchat1"
+    )
+    temp_db.claim_role("old-chat-1111", "reviewer", "gemini-oldchat1")
+    with temp_db.get_connection() as conn:
+        conn.execute("UPDATE sessions SET last_seen=last_seen-100000 WHERE session_id='old-chat-1111'")
+
+    # Chat A claims `reviewer` -> takes over from stale holder with no prompt.
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "aaaa1111-0000")
+    srv_a = MCPServer(db=temp_db)
+    res_a = srv_a._tool_bus_set_identity({"agent_id": "reviewer", "scope": "session"})
+    assert res_a["action"] == "taken_over"
+    assert [m["chat_address"] for m in res_a["members"]] == ["gemini-aaaa1111"]
+
+    # Chat B claims `reviewer` while Chat A is live -> joins as second member.
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "bbbb2222-0000")
+    srv_b = MCPServer(db=temp_db)
+    res_b = srv_b._tool_bus_set_identity({"agent_id": "reviewer", "scope": "session"})
+    assert res_b["action"] == "joined"
+    assert {m["chat_address"] for m in res_b["members"]} == {"gemini-aaaa1111", "gemini-bbbb2222"}
+
+    # Deliberate force takeover replaces other members.
+    res_force = srv_b._tool_bus_set_identity(
+        {"agent_id": "reviewer", "scope": "session", "force": True}
+    )
+    assert res_force["action"] == "taken_over"
+    assert [m["chat_address"] for m in res_force["members"]] == ["gemini-bbbb2222"]
+
+
+def test_role_group_queue_routing_fanout_and_direct_address(temp_db, monkeypatch):
+    # Two live reviewers in role group `reviewer`.
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "aaaa1111-0000")
+    srv_a = MCPServer(db=temp_db)
+    srv_a._tool_bus_set_identity({"agent_id": "reviewer", "scope": "session"})
+
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "bbbb2222-0000")
+    srv_b = MCPServer(db=temp_db)
+    srv_b._tool_bus_set_identity({"agent_id": "reviewer", "scope": "session"})
+
+    # Sender chat.
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "cccc3333-0000")
+    sender = MCPServer(db=temp_db)
+
+    # 1. Default send picks first idle member (aaaa1111).
+    r1 = sender._tool_bus_send({"to": "reviewer", "message": "task 1"})
+    assert r1["resolved_to"] == "gemini-aaaa1111"
+    assert r1["role"] == "reviewer"
+
+    # 2. While aaaa1111 has unread mail, next send picks idle bbbb2222.
+    r2 = sender._tool_bus_send({"to": "reviewer", "message": "task 2"})
+    assert r2["resolved_to"] == "gemini-bbbb2222"
+
+    # Each member reads ONLY its own assigned task.
+    inbox_a = srv_a._tool_bus_inbox({"agent_name": "reviewer"})
+    inbox_b = srv_b._tool_bus_inbox({"agent_name": "reviewer"})
+    assert [m["content"] for m in inbox_a["messages"]] == ["task 1"]
+    assert [m["content"] for m in inbox_b["messages"]] == ["task 2"]
+
+    # 3. Both idle now -> picks least recently sent to (aaaa1111).
+    r3 = sender._tool_bus_send({"to": "reviewer", "message": "task 3"})
+    assert r3["resolved_to"] == "gemini-aaaa1111"
+    srv_a._tool_bus_inbox({"agent_name": "reviewer"})
+
+    # 4. fanout="all" delivers a copy to every live member.
+    rf = sender._tool_bus_send({"to": "reviewer", "message": "all hands", "fanout": "all"})
+    assert rf["fanout"] == "all"
+    assert set(rf["recipients"]) == {"gemini-aaaa1111", "gemini-bbbb2222"}
+    assert [m["content"] for m in srv_a._tool_bus_inbox({})["messages"]] == ["all hands"]
+    assert [m["content"] for m in srv_b._tool_bus_inbox({})["messages"]] == ["all hands"]
+
+    # 5. Direct message to a member's own address reaches that exact member.
+    rd = sender._tool_bus_send({"to": "gemini-bbbb2222", "message": "direct to b"})
+    assert rd["resolved_to"] == "gemini-bbbb2222"
+    assert srv_a._tool_bus_inbox({})["messages"] == []
+    assert [m["content"] for m in srv_b._tool_bus_inbox({})["messages"]] == ["direct to b"]
+
+    # 6. bus_list_roles shows each member and liveness.
+    roles = {r["role_id"]: r for r in sender._tool_bus_list_roles({})["roles"]}
+    rev = roles["reviewer"]
+    assert rev["live_count"] == 2
+    assert {m["chat_address"] for m in rev["members"]} == {"gemini-aaaa1111", "gemini-bbbb2222"}
+    assert all(m["live"] is True for m in rev["members"])
+
+
+def test_stale_role_unread_mail_handed_to_next_claimant(temp_db, monkeypatch):
+    # Reproduce 2026-12-09: old reviewer chat goes stale with unread mail waiting.
+    temp_db.register_session(
+        "f144777c-old", "reviewer", "antigravity", "antigravity", pid=0, chat_address="gemini-f144777c"
+    )
+    temp_db.claim_role("f144777c-old", "reviewer", "gemini-f144777c")
+    # Mail 1: routed to the old holder while it held `reviewer`.
+    temp_db.send_message(
+        from_agent="maintainer",
+        to_agent="gemini-f144777c",
+        content="hpa-review2 task A",
+        topic="hpa-review2",
+        routed_role="reviewer",
+    )
+    # Mark old holder stale.
+    with temp_db.get_connection() as conn:
+        conn.execute("UPDATE sessions SET last_seen=last_seen-100000 WHERE session_id='f144777c-old'")
+
+    # Mail 2: sent to `reviewer` after old holder became stale -> queued on role.
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "dddd4444-0000")
+    dispatcher = MCPServer(db=temp_db)
+    r = dispatcher._tool_bus_send(
+        {"to": "reviewer", "message": "hpa-review2 task B", "topic": "hpa-review2"}
+    )
+    assert r["resolved_to"] == "reviewer"
+
+    # New Gemini chat claims `reviewer` -> inherits BOTH unread messages!
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "9999aaaa-0000")
+    new_rev = MCPServer(db=temp_db)
+    claimed = new_rev._tool_bus_set_identity({"agent_id": "reviewer", "scope": "session"})
+    assert claimed["action"] == "taken_over"
+    assert claimed["inherited_messages"] == 2
+
+    inbox = new_rev._tool_bus_inbox({})
+    contents = [m["content"] for m in inbox["messages"]]
+    assert contents == ["hpa-review2 task A", "hpa-review2 task B"]

@@ -57,6 +57,7 @@ class MCPServer:
         self.db = db or Database()
         self.doorbells = DoorbellManager()
         self.current_agent_id = "anonymous"
+        self.current_chat_address = ""
         self.current_framework = "generic"
         self.current_session_id = "unknown"
         self.current_doorbell_type = "file"
@@ -143,7 +144,20 @@ class MCPServer:
             harness=harness,
             doorbell_type=doorbell_type,
             doorbell_target=doorbell_target,
+            chat_address=self.current_chat_address,
         )
+        # Keep the chat's own per-conversation address directly reachable even
+        # after it claims a team role.
+        if self.current_chat_address and self.current_chat_address != identity_obj.agent_id:
+            self.db.register_agent(
+                agent_id=self.current_chat_address,
+                framework=harness,
+                doorbell_type=doorbell_type,
+                doorbell_target=doorbell_target,
+                trust_level=TRUST_VERIFIED,
+                capabilities=["send", "inbox", "ack", "history"],
+                ephemeral=True,
+            )
 
         token = load_token(identity_obj.agent_id)
         if not token or not self.db.verify_sender(identity_obj.agent_id, token):
@@ -222,6 +236,7 @@ class MCPServer:
                 harness = "generic"
 
             session_id = self._session_id(harness)
+            self.current_chat_address = identity.chat_address(harness, session_id, os.getcwd())
             configured = identity.resolve(harness, session_id, os.getcwd())
             self.current_suggestion = (
                 configured.agent_id if configured.stable else ""
@@ -273,7 +288,7 @@ class MCPServer:
     # --------------------------------------------------------------- policy
     @staticmethod
     def _identity_policy() -> str:
-        return (os.environ.get("AGENT_BUS_IDENTITY_POLICY") or "required").strip().lower()
+        return (os.environ.get("AGENT_BUS_IDENTITY_POLICY") or "auto").strip().lower()
 
     def _identity_is_stable(self) -> bool:
         return bool(self.current_identity and self.current_identity.stable)
@@ -337,6 +352,12 @@ class MCPServer:
                         "idempotency_key": {"type": "string", "description": "Deduplication key"},
                         "ttl": {"type": "number", "description": "Message TTL in seconds"},
                         "conversation_id": {"type": "string"},
+                        "fanout": {
+                            "type": "string",
+                            "enum": ["one", "all"],
+                            "default": "one",
+                            "description": "Role group routing: 'one' (idle-first/LRU) or 'all' (copy to every live member)",
+                        },
                     },
                     "required": ["to"],
                 },
@@ -451,6 +472,11 @@ class MCPServer:
                             "default": "workspace",
                         },
                         "workspace": {"type": "string"},
+                        "force": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "Force takeover of a role currently held by another live chat",
+                        },
                     },
                     "required": ["agent_id"],
                 },
@@ -565,14 +591,90 @@ class MCPServer:
                 "code": "unverified_sender",
             }
 
-        resolved_to, agent_info = self.db.resolve_recipient(to_agent)
-        endpoint = self.db.resolve_endpoint(resolved_to)
         topic = args.get("topic") or "general"
+        fanout = (args.get("fanout") or "one").strip().lower()
+        if fanout not in ("one", "all"):
+            return {"error": "fanout must be 'one' or 'all'"}
         ttl = args.get("ttl")
         try:
             ttl_value = float(ttl) if ttl is not None else None
         except (TypeError, ValueError):
             ttl_value = None
+
+        is_role = self.db.get_role(to_agent) is not None
+        role_targets = (
+            self.db.select_role_targets(to_agent, fanout=fanout) if is_role else []
+        )
+        if role_targets:
+            deliveries = []
+            for idx, member in enumerate(role_targets):
+                target_addr = member["chat_address"]
+                idem = args.get("idempotency_key")
+                if idem and fanout == "all":
+                    idem = "%s:%s" % (idem, target_addr)
+                res = self.db.send_message(
+                    from_agent=from_agent,
+                    to_agent=target_addr,
+                    content=content,
+                    topic=topic,
+                    conversation_id=args.get("conversation_id") or "",
+                    ttl=ttl_value,
+                    idempotency_key=idem,
+                    sender_verified=verified,
+                    trust=TRUST_VERIFIED if verified else TRUST_UNVERIFIED,
+                    routed_role=to_agent,
+                )
+                if res.get("idempotent"):
+                    res["delivery"] = {"ok": True, "pushed": False, "method": "idempotent", "error": None}
+                    res["resolved_to"] = target_addr
+                    res["session_id"] = member["session_id"]
+                    res["role"] = to_agent
+                    deliveries.append(res)
+                    continue
+
+                info = {
+                    "agent_id": target_addr,
+                    "session_id": member["session_id"],
+                    "framework": member["harness"],
+                    "doorbell_type": member["doorbell_type"],
+                    "doorbell_target": member["doorbell_target"]
+                    or str(Path.home() / ".agent-bus" / "doorbells" / ("%s.bell" % target_addr)),
+                    "from_agent": from_agent,
+                    "topic": topic,
+                    "message_id": res["message_id"],
+                    "trust": res["trust"],
+                    "sender_verified": verified,
+                }
+                delivery = self.doorbells.ring(info, content)
+                if delivery.ok:
+                    self.db.mark_delivered(res["message_id"], delivery.method)
+                    res["status"] = "delivered"
+                else:
+                    self.db.mark_delivery_failed(res["message_id"], delivery.error or "unknown")
+                res["delivery"] = delivery.as_dict()
+                res["resolved_to"] = target_addr
+                res["session_id"] = member["session_id"]
+                res["role"] = to_agent
+                deliveries.append(res)
+
+            if fanout == "one":
+                return deliveries[0]
+            first = deliveries[0]
+            return {
+                "status": "delivered" if all(d.get("status") == "delivered" for d in deliveries) else first.get("status"),
+                "message_id": first["message_id"],
+                "from": from_agent,
+                "to": to_agent,
+                "role": to_agent,
+                "fanout": "all",
+                "topic": topic,
+                "recipients": [d["resolved_to"] for d in deliveries],
+                "deliveries": deliveries,
+                "delivery": first["delivery"],
+            }
+
+        resolved_to, agent_info = self.db.resolve_recipient(to_agent)
+        endpoint = self.db.resolve_endpoint(resolved_to)
 
         result = self.db.send_message(
             from_agent=from_agent,
@@ -584,6 +686,7 @@ class MCPServer:
             idempotency_key=args.get("idempotency_key"),
             sender_verified=verified,
             trust=TRUST_VERIFIED if verified else TRUST_UNVERIFIED,
+            routed_role=to_agent if is_role else None,
         )
 
         if result.get("idempotent"):
@@ -623,6 +726,17 @@ class MCPServer:
             result["alias_resolved"] = True
         return result
 
+    def _inbox_addresses(self, agent_name: str) -> tuple[str, List[str]]:
+        """Resolve mailbox addresses for ``agent_name`` without stealing peer-group mail."""
+        if agent_name in (self.current_agent_id, self.current_chat_address):
+            if self.db.get_role(agent_name):
+                live = [m for m in self.db.role_members(agent_name) if m["live"]]
+                if len(live) > 1 and self.current_chat_address:
+                    return self.current_chat_address, [self.current_session_id]
+            extras = [a for a in (self.current_chat_address, self.current_session_id) if a and a != agent_name]
+            return agent_name, extras
+        return agent_name, []
+
     def _tool_bus_inbox(self, args: Dict[str, Any]) -> Dict[str, Any]:
         self.db.expire_messages()
         explicit = (args.get("agent_name") or "").strip()
@@ -633,6 +747,7 @@ class MCPServer:
         if not agent_name:
             return {"error": "Missing 'agent_name'"}
 
+        primary, extras = self._inbox_addresses(agent_name)
         unread_only = bool(args.get("unread_only", True))
         mark_read = bool(args.get("mark_read", True))
         limit = max(1, min(int(args.get("limit", DEFAULT_INBOX_LIMIT)), MAX_INBOX_LIMIT))
@@ -640,12 +755,16 @@ class MCPServer:
         timeout = min(max(1, int(args.get("timeout", DEFAULT_WAIT_SECONDS))), MAX_WAIT_SECONDS)
 
         if not wait:
-            messages = self.db.fetch_inbox(agent_name, unread_only, mark_read, limit)
+            messages = self.db.fetch_inbox(
+                primary, unread_only, mark_read, limit, extra_addresses=extras
+            )
             return {"messages": messages, "count": len(messages)}
 
         start = time.time()
         while True:
-            messages = self.db.fetch_inbox(agent_name, unread_only, mark_read, limit)
+            messages = self.db.fetch_inbox(
+                primary, unread_only, mark_read, limit, extra_addresses=extras
+            )
             if messages or (time.time() - start) >= timeout:
                 return {"messages": messages, "count": len(messages)}
             time.sleep(0.2)
@@ -658,12 +777,15 @@ class MCPServer:
         agent_name = (explicit or self.current_agent_id).strip()
         if not agent_name:
             return {"error": "Missing 'agent_name'"}
+        primary, extras = self._inbox_addresses(agent_name)
         timeout = min(max(1, int(args.get("timeout", DEFAULT_WAIT_SECONDS))), MAX_WAIT_SECONDS)
         mark_read = bool(args.get("mark_read", True))
 
         start = time.time()
         while time.time() - start < timeout:
-            messages = self.db.fetch_inbox(agent_name, True, mark_read, DEFAULT_INBOX_LIMIT)
+            messages = self.db.fetch_inbox(
+                primary, True, mark_read, DEFAULT_INBOX_LIMIT, extra_addresses=extras
+            )
             if messages:
                 return {"status": "received", "messages": messages, "count": len(messages)}
             time.sleep(0.2)
@@ -712,15 +834,28 @@ class MCPServer:
         return result
 
     def _tool_bus_list_roles(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        roles = [
-            {
-                "role_id": r["role_id"],
-                "icon": r["icon"],
-                "description": r.get("description") or "",
-                "builtin": bool(r.get("builtin")),
-            }
-            for r in self.db.list_roles()
-        ]
+        roles = []
+        for r in self.db.list_roles():
+            members = [
+                {
+                    "chat_address": m["chat_address"],
+                    "session_id": m["session_id"],
+                    "harness": m["harness"],
+                    "live": m["live"],
+                    "unread": m["unread"],
+                }
+                for m in self.db.role_members(r["role_id"])
+            ]
+            roles.append(
+                {
+                    "role_id": r["role_id"],
+                    "icon": r["icon"],
+                    "description": r.get("description") or "",
+                    "builtin": bool(r.get("builtin")),
+                    "members": members,
+                    "live_count": sum(1 for m in members if m["live"]),
+                }
+            )
         return {"roles": roles, "count": len(roles)}
 
     def _tool_bus_set_identity(self, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -750,11 +885,20 @@ class MCPServer:
         if scope not in ("session", "workspace", "global"):
             return {"error": "scope must be session|workspace|global"}
 
-        # The user confirmed this role: bind it to this conversation only.
-        self.db.set_claim(self.current_session_id, agent_id)
+        # Bind or join the role (takes over if free/stale or --force; joins as
+        # an additional member if another live chat already holds it).
+        chat_addr = self.current_chat_address or identity.chat_address(
+            framework, self.current_session_id, os.getcwd()
+        )
+        self.current_chat_address = chat_addr
+        claim_info = self.db.claim_role(
+            self.current_session_id,
+            agent_id,
+            chat_addr,
+            force=bool(args.get("force", False)),
+        )
 
-        # Persist the suggestion for future conversations (still requires
-        # confirmation; it never auto-claims a new session).
+        # Persist the suggestion for future conversations.
         identity.set_identity(
             agent_id, display_name, role, framework, ""
         )
@@ -781,12 +925,21 @@ class MCPServer:
         )
         result = self._tool_bus_whoami({})
         result["scope"] = scope
-        closed = set(self.db.closed_claim_sessions())
+        result["action"] = claim_info["action"]
+        result["inherited_messages"] = claim_info["inherited_messages"]
+        result["members"] = [
+            {
+                "chat_address": m["chat_address"],
+                "session_id": m["session_id"],
+                "harness": m["harness"],
+                "live": m["live"],
+            }
+            for m in claim_info["members"]
+        ]
         others = [
-            claim["session_id"]
-            for claim in self.db.claims_for_agent(agent_id)
-            if claim["session_id"] != self.current_session_id
-            and claim["session_id"] not in closed
+            m["session_id"]
+            for m in claim_info["members"]
+            if m["session_id"] != self.current_session_id and m["live"]
         ]
         if others:
             result["warnings"] = [
@@ -815,6 +968,7 @@ class MCPServer:
         ident = self.current_identity
         return {
             "agent_id": self.current_agent_id,
+            "chat_address": self.current_chat_address,
             "session_id": self.current_session_id,
             "framework": self.current_framework,
             "stable": bool(ident and ident.stable),

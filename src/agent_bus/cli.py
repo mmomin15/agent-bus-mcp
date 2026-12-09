@@ -49,6 +49,68 @@ def cmd_send(args: argparse.Namespace, db: Database, doorbells: DoorbellManager)
         print("❌ Sender is not authenticated (use `agent-bus register` first)", file=sys.stderr)
         return 3
 
+    fanout = (getattr(args, "fanout", None) or "one").strip().lower()
+    is_role = db.get_role(args.to) is not None
+    role_targets = db.select_role_targets(args.to, fanout=fanout) if is_role else []
+    if role_targets:
+        all_ok = True
+        for member in role_targets:
+            target_addr = member["chat_address"]
+            idem = args.idempotency_key
+            if idem and fanout == "all":
+                idem = "%s:%s" % (idem, target_addr)
+            result = db.send_message(
+                from_agent=args.sender,
+                to_agent=target_addr,
+                content=content,
+                topic=args.topic,
+                conversation_id=args.conv,
+                ttl=args.ttl,
+                idempotency_key=idem,
+                sender_verified=verified,
+                trust=TRUST_VERIFIED if verified else TRUST_UNVERIFIED,
+                routed_role=args.to,
+            )
+            if result.get("idempotent"):
+                print("ℹ️  Duplicate send (idempotency_key); message #%s already exists." % result["message_id"])
+                continue
+            info: Dict[str, Any] = {
+                "agent_id": target_addr,
+                "session_id": member["session_id"],
+                "framework": member["harness"],
+                "doorbell_type": member["doorbell_type"],
+                "doorbell_target": member["doorbell_target"]
+                or str(Path.home() / ".agent-bus" / "doorbells" / ("%s.bell" % target_addr)),
+                "from_agent": args.sender,
+                "topic": args.topic,
+                "message_id": result["message_id"],
+                "trust": result["trust"],
+                "sender_verified": verified,
+            }
+            delivery = doorbells.ring(info, content)
+            if delivery.ok:
+                db.mark_delivered(result["message_id"], delivery.method)
+                result["status"] = "delivered"
+            else:
+                db.mark_delivery_failed(result["message_id"], delivery.error or "unknown")
+                all_ok = False
+            print(
+                "✅ #%s [%s] %s -> %s (role=%s) | status=%s | delivery=%s (pushed=%s)"
+                % (
+                    result["message_id"][:8],
+                    args.topic,
+                    args.sender,
+                    target_addr,
+                    args.to,
+                    result["status"],
+                    delivery.method,
+                    delivery.pushed,
+                )
+            )
+            if delivery.error:
+                print("   note: %s" % delivery.error)
+        return 0 if all_ok else 1
+
     resolved_to, agent_info = db.resolve_recipient(args.to)
     endpoint = db.resolve_endpoint(resolved_to)  # live session: lets the doorbell wake it
     result = db.send_message(
@@ -61,6 +123,7 @@ def cmd_send(args: argparse.Namespace, db: Database, doorbells: DoorbellManager)
         idempotency_key=args.idempotency_key,
         sender_verified=verified,
         trust=TRUST_VERIFIED if verified else TRUST_UNVERIFIED,
+        routed_role=args.to if is_role else None,
     )
 
     if result.get("idempotent"):
@@ -323,12 +386,24 @@ def _require_registered_role(db: Database, agent_id: str) -> bool:
 
 
 def cmd_role_list(args: argparse.Namespace, db: Database) -> int:
-    print("%-4s %-14s %-8s %s" % ("图标", "ROLE", "类型", "说明"))
-    print("-" * 70)
+    print("%-4s %-14s %-8s %-10s %s" % ("图标", "ROLE", "类型", "MEMBERS", "说明"))
+    print("-" * 82)
     for r in db.list_roles():
+        members = db.role_members(r["role_id"])
+        live_addrs = [m["chat_address"] for m in members if m["live"]]
+        stale_count = sum(1 for m in members if not m["live"])
+        summary = (
+            ",".join(live_addrs) if live_addrs else ("0 live (%d stale)" % stale_count if stale_count else "-")
+        )
         print(
-            "%-4s %-14s %-8s %s"
-            % (r["icon"], r["role_id"], "内置" if r.get("builtin") else "自定义", r.get("description") or "")
+            "%-4s %-14s %-8s %-10s %s"
+            % (
+                r["icon"],
+                r["role_id"],
+                "内置" if r.get("builtin") else "自定义",
+                summary[:24],
+                r.get("description") or "",
+            )
         )
     return 0
 
@@ -395,11 +470,11 @@ def cmd_identity_claim(args: argparse.Namespace, db: Database) -> int:
     if not _require_registered_role(db, agent_id):
         return 1
 
-    explicit_or_env_sid = (args.session_id or "").strip() or _env_session_id(harness)
+    own_env_sid = _env_session_id(harness)
+    explicit_or_env_sid = (args.session_id or "").strip() or own_env_sid
     session_id = explicit_or_env_sid or _default_session_id(harness)
-    db.set_claim(session_id, agent_id)
-
     effective_fw = args.framework or harness
+    chat_addr = identity.chat_address(effective_fw, session_id, workspace)
     doorbell_type = (
         "claude"
         if effective_fw in ("claude", "claude-code")
@@ -422,9 +497,14 @@ def cmd_identity_claim(args: argparse.Namespace, db: Database) -> int:
             role=args.role or None,
             ephemeral=False,
         )
-    # Never register synthetic PID-derived fallback session ids (they would
-    # shadow a live session endpoint). On an existing session row, update only
-    # `agent_id` so its live socket/token/pid/harness are preserved.
+    if chat_addr != agent_id and not db.get_agent(chat_addr):
+        db.register_agent(
+            chat_addr,
+            framework=effective_fw,
+            doorbell_type=doorbell_type,
+            doorbell_target=str(Path.home() / ".agent-bus" / "doorbells" / ("%s.bell" % chat_addr)),
+            ephemeral=True,
+        )
     if explicit_or_env_sid:
         if db.get_session(session_id) is not None:
             db.rebind_session_agent(session_id, agent_id)
@@ -436,7 +516,15 @@ def cmd_identity_claim(args: argparse.Namespace, db: Database) -> int:
                 doorbell_type=doorbell_type,
                 doorbell_target=doorbell_target,
                 pid=0,
+                chat_address=chat_addr,
             )
+
+    claim_info = db.claim_role(
+        session_id,
+        agent_id,
+        chat_addr,
+        force=bool(getattr(args, "force", False)),
+    )
 
     if args.remember == "workspace":
         path = identity.use_in_workspace(agent_id, workspace)
@@ -445,9 +533,12 @@ def cmd_identity_claim(args: argparse.Namespace, db: Database) -> int:
         identity.set_default(agent_id)
         print("   remembered as global default (still requires confirmation)")
 
-    print("✅ 会话已确认身份")
+    print("✅ 会话已确认身份 (%s)" % claim_info["action"])
     print("   session:  %s" % session_id)
     print("   agent_id: %s" % agent_id)
+    print("   address:  %s" % chat_addr)
+    if claim_info["inherited_messages"]:
+        print("   inherited unread role messages: %d" % claim_info["inherited_messages"])
     return 0
 
 
@@ -787,6 +878,9 @@ def _resolve_listen_agent(args: argparse.Namespace, db: Database) -> Optional[st
     if env_id:
         return env_id
     harness = _detect_harness()
+    env_sid = _env_session_id(harness)
+    if env_sid:
+        return identity.chat_address(harness, env_sid, os.getcwd())
     session_id = _default_session_id(harness)
     claimed = db.get_claim(session_id)
     return claimed or None
@@ -916,6 +1010,7 @@ def main() -> None:
     p_send.add_argument("--idempotency-key", default=None)
     p_send.add_argument("--auth-token", default="")
     p_send.add_argument("--require-auth", action="store_true")
+    p_send.add_argument("--fanout", choices=["one", "all"], default="one")
     p_send.add_argument("content")
 
     p_inbox = sub.add_parser("inbox", help="View inbox")
@@ -982,6 +1077,9 @@ def main() -> None:
     p_iclaim.add_argument("--framework", default="")
     p_iclaim.add_argument(
         "--remember", choices=["none", "workspace", "global"], default="none"
+    )
+    p_iclaim.add_argument(
+        "--force", action="store_true", help="Force takeover of a role held by another live chat"
     )
     ident_sub.add_parser("claims", help="List per-session identity claims")
     p_unclaim = ident_sub.add_parser("unclaim", help="Remove per-session identity claims")

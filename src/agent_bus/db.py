@@ -21,7 +21,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from . import procmap
 from .constants import (
@@ -135,9 +135,12 @@ class Database:
             self._create_agents_table(conn)
             self._migrate_agents_if_needed(conn)
             self._create_sessions_table(conn)
+            self._migrate_sessions_if_needed(conn)
             self._create_claims_table(conn)
             self._create_roles_table(conn)
+            self._create_role_members_table(conn)
             self._create_messages_table(conn)
+            self._migrate_messages_columns_if_needed(conn)
             self._create_indexes(conn)
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS schema_meta ("
@@ -203,6 +206,34 @@ class Database:
             "CREATE INDEX IF NOT EXISTS idx_sessions_agent "
             "ON sessions(agent_id, last_seen);"
         )
+
+    def _migrate_sessions_if_needed(self, conn: sqlite3.Connection) -> None:
+        cols = self._columns(conn, "sessions")
+        if "chat_address" not in cols:
+            conn.execute("ALTER TABLE sessions ADD COLUMN chat_address TEXT;")
+
+    def _create_role_members_table(self, conn: sqlite3.Connection) -> None:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS role_members (
+                role_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                chat_address TEXT NOT NULL,
+                joined_at REAL NOT NULL,
+                last_assigned_at REAL NOT NULL DEFAULT 0,
+                PRIMARY KEY (role_id, session_id)
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_role_members_role "
+            "ON role_members(role_id, last_assigned_at, joined_at);"
+        )
+
+    def _migrate_messages_columns_if_needed(self, conn: sqlite3.Connection) -> None:
+        cols = self._columns(conn, "messages")
+        if "routed_role" not in cols:
+            conn.execute("ALTER TABLE messages ADD COLUMN routed_role TEXT;")
 
     def _create_roles_table(self, conn: sqlite3.Connection) -> None:
         """Registry of roles an agent may take. Identities must be registered."""
@@ -528,6 +559,7 @@ class Database:
         doorbell_target: Optional[str] = None,
         pid: Optional[int] = None,
         host: Optional[str] = None,
+        chat_address: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Bind an ephemeral runtime session to a stable agent identity."""
         now = time.time()
@@ -540,8 +572,9 @@ class Database:
                 """
                 INSERT INTO sessions (
                     session_id, agent_id, harness, doorbell_type,
-                    doorbell_target, pid, host, status, started_at, last_seen
-                ) VALUES (?,?,?,?,?,?,?, 'active', ?, ?)
+                    doorbell_target, pid, host, status, started_at, last_seen,
+                    chat_address
+                ) VALUES (?,?,?,?,?,?,?, 'active', ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
                     agent_id=excluded.agent_id,
                     harness=excluded.harness,
@@ -550,7 +583,8 @@ class Database:
                     pid=CASE WHEN excluded.pid = 0 THEN sessions.pid ELSE excluded.pid END,
                     host=excluded.host,
                     status='active',
-                    last_seen=excluded.last_seen
+                    last_seen=excluded.last_seen,
+                    chat_address=COALESCE(NULLIF(excluded.chat_address, ''), sessions.chat_address)
                 """,
                 (
                     session_id,
@@ -562,6 +596,7 @@ class Database:
                     host,
                     now,
                     now,
+                    chat_address or "",
                 ),
             )
         return {
@@ -571,6 +606,7 @@ class Database:
             "harness": harness,
             "doorbell_type": doorbell_type,
             "doorbell_target": doorbell_target,
+            "chat_address": chat_address or "",
         }
 
     def get_session(self, session_id: str) -> Optional[Dict[str, Any]]:
@@ -671,9 +707,240 @@ class Database:
     def session_ids_for(self, agent_id: str) -> List[str]:
         with self.get_connection() as conn:
             rows = conn.execute(
-                "SELECT session_id FROM sessions WHERE agent_id=?", (agent_id,)
+                "SELECT session_id FROM sessions WHERE agent_id=? OR chat_address=?",
+                (agent_id, agent_id),
             ).fetchall()
         return [row["session_id"] for row in rows]
+
+    def is_session_live(
+        self, session_id: str, ttl: float = DEFAULT_AGENT_TTL_SECONDS
+    ) -> bool:
+        """True when ``session_id`` has a recent heartbeat, live PID, or procmap entry."""
+        sess = self.get_session(session_id)
+        if not sess:
+            return bool(procmap.find_by_session(session_id))
+        now = time.time()
+        last_seen = sess.get("last_seen") or 0
+        if last_seen and (now - last_seen) <= ttl:
+            return True
+        host = sess.get("host")
+        if host in (None, "", socket.gethostname()):
+            pid = sess.get("pid")
+            if pid and _pid_alive(int(pid)):
+                return True
+            if procmap.find_by_session(session_id):
+                return True
+        return False
+
+    def _unread_count_for(
+        self, conn: sqlite3.Connection, addresses: Sequence[str]
+    ) -> int:
+        clean = [a for a in addresses if a]
+        if not clean:
+            return 0
+        addr_ph = ",".join("?" * len(clean))
+        st_ph = ",".join("?" * len(UNREAD_STATUSES))
+        row = conn.execute(
+            "SELECT COUNT(*) AS c FROM messages WHERE to_agent IN (%s) AND status IN (%s)"
+            % (addr_ph, st_ph),
+            clean + list(UNREAD_STATUSES),
+        ).fetchone()
+        return int(row["c"]) if row else 0
+
+    def role_members(
+        self, role_id: str, ttl: float = DEFAULT_AGENT_TTL_SECONDS
+    ) -> List[Dict[str, Any]]:
+        """Return every member of ``role_id`` (from role_members + legacy claims)."""
+        with self.get_connection() as conn:
+            rm_rows = conn.execute(
+                "SELECT role_id, session_id, chat_address, joined_at, last_assigned_at "
+                "FROM role_members WHERE role_id=? ORDER BY joined_at ASC",
+                (role_id,),
+            ).fetchall()
+            claim_rows = conn.execute(
+                "SELECT session_id, claimed_at FROM claims WHERE agent_id=? "
+                "ORDER BY claimed_at ASC",
+                (role_id,),
+            ).fetchall()
+
+        by_sid: Dict[str, Dict[str, Any]] = {}
+        for r in rm_rows:
+            by_sid[r["session_id"]] = {
+                "role_id": role_id,
+                "session_id": r["session_id"],
+                "chat_address": r["chat_address"],
+                "joined_at": float(r["joined_at"] or 0),
+                "last_assigned_at": float(r["last_assigned_at"] or 0),
+            }
+        for c in claim_rows:
+            sid = c["session_id"]
+            if sid not in by_sid:
+                by_sid[sid] = {
+                    "role_id": role_id,
+                    "session_id": sid,
+                    "chat_address": "",
+                    "joined_at": float(c["claimed_at"] or 0),
+                    "last_assigned_at": 0.0,
+                }
+
+        members: List[Dict[str, Any]] = []
+        with self.get_connection() as conn:
+            for sid, item in by_sid.items():
+                sess = self.get_session(sid) or {}
+                harness = str(sess.get("harness") or "generic")
+                addr = item["chat_address"] or str(sess.get("chat_address") or "")
+                if not addr:
+                    from agent_bus import identity as _identity
+
+                    addr = _identity.chat_address(harness, sid)
+                live = self.is_session_live(sid, ttl=ttl)
+                unread = self._unread_count_for(conn, [addr, sid])
+                members.append(
+                    {
+                        "role_id": role_id,
+                        "session_id": sid,
+                        "chat_address": addr,
+                        "harness": harness,
+                        "doorbell_type": sess.get("doorbell_type") or (
+                            harness if harness in ("antigravity", "dsh", "codex", "cursor") else "file"
+                        ),
+                        "doorbell_target": sess.get("doorbell_target") or "",
+                        "pid": sess.get("pid"),
+                        "live": live,
+                        "unread": unread,
+                        "joined_at": item["joined_at"],
+                        "last_assigned_at": item["last_assigned_at"],
+                    }
+                )
+        return members
+
+    def claim_role(
+        self,
+        session_id: str,
+        role_id: str,
+        chat_address: str,
+        force: bool = False,
+        ttl: float = DEFAULT_AGENT_TTL_SECONDS,
+    ) -> Dict[str, Any]:
+        """Claim or join ``role_id`` for ``session_id`` with stale takeover & mail handoff."""
+        now = time.time()
+        existing = self.role_members(role_id, ttl=ttl)
+        others = [m for m in existing if m["session_id"] != session_id]
+        live_others = [m for m in others if m["live"]]
+        stale_others = [m for m in others if not m["live"]]
+
+        removed_sids: List[str] = []
+        stale_addrs: List[str] = []
+        if force:
+            action = "taken_over" if others else "claimed"
+            removed_sids = [m["session_id"] for m in others]
+            stale_addrs = [m["chat_address"] for m in others] + removed_sids
+        elif not live_others:
+            action = "taken_over" if stale_others else "claimed"
+            removed_sids = [m["session_id"] for m in stale_others]
+            stale_addrs = [m["chat_address"] for m in stale_others] + removed_sids
+        else:
+            action = "joined"
+            removed_sids = [m["session_id"] for m in stale_others]
+            stale_addrs = [m["chat_address"] for m in stale_others] + removed_sids
+
+        inherited = 0
+        with self.get_connection() as conn:
+            # Remove this session from any previous role in role_members.
+            conn.execute(
+                "DELETE FROM role_members WHERE session_id=? AND role_id!=?",
+                (session_id, role_id),
+            )
+            for rsid in removed_sids:
+                conn.execute(
+                    "DELETE FROM role_members WHERE role_id=? AND session_id=?",
+                    (role_id, rsid),
+                )
+                conn.execute(
+                    "DELETE FROM claims WHERE agent_id=? AND session_id=?",
+                    (role_id, rsid),
+                )
+            conn.execute(
+                "INSERT INTO role_members(role_id, session_id, chat_address, joined_at, last_assigned_at) "
+                "VALUES(?,?,?,?,0) "
+                "ON CONFLICT(role_id, session_id) DO UPDATE SET chat_address=excluded.chat_address",
+                (role_id, session_id, chat_address, now),
+            )
+            conn.execute(
+                "INSERT INTO claims(session_id, agent_id, claimed_at) VALUES(?,?,?) "
+                "ON CONFLICT(session_id) DO UPDATE SET "
+                "agent_id=excluded.agent_id, claimed_at=excluded.claimed_at",
+                (session_id, role_id, now),
+            )
+
+            # Hand over unread role mail when taking over a free/stale role (or --force).
+            if action in ("claimed", "taken_over"):
+                st_ph = ",".join("?" * len(UNREAD_STATUSES))
+                cur = conn.execute(
+                    "UPDATE messages SET to_agent=?, routed_role=COALESCE(routed_role, ?) "
+                    "WHERE to_agent=? AND status IN (%s)" % st_ph,
+                    [chat_address, role_id, role_id] + list(UNREAD_STATUSES),
+                )
+                inherited += cur.rowcount
+                clean_stale = [a for a in set(stale_addrs) if a and a != chat_address]
+                if clean_stale:
+                    a_ph = ",".join("?" * len(clean_stale))
+                    cur2 = conn.execute(
+                        "UPDATE messages SET to_agent=? "
+                        "WHERE routed_role=? AND to_agent IN (%s) AND status IN (%s)"
+                        % (a_ph, st_ph),
+                        [chat_address, role_id] + clean_stale + list(UNREAD_STATUSES),
+                    )
+                    inherited += cur2.rowcount
+
+        return {
+            "action": action,
+            "role_id": role_id,
+            "session_id": session_id,
+            "chat_address": chat_address,
+            "removed_sessions": removed_sids,
+            "inherited_messages": inherited,
+            "members": self.role_members(role_id, ttl=ttl),
+        }
+
+    def select_role_targets(
+        self,
+        role_id: str,
+        fanout: str = "one",
+        ttl: float = DEFAULT_AGENT_TTL_SECONDS,
+    ) -> List[Dict[str, Any]]:
+        """Pick one (idle-first, then LRU) or all live members of ``role_id``."""
+        live = [m for m in self.role_members(role_id, ttl=ttl) if m["live"]]
+        if not live:
+            return []
+        now = time.time()
+        if fanout == "all":
+            chosen = live
+        else:
+            live.sort(
+                key=lambda m: (
+                    0 if m["unread"] == 0 else 1,
+                    m["last_assigned_at"],
+                    m["joined_at"],
+                    m["session_id"],
+                )
+            )
+            chosen = [live[0]]
+        with self.get_connection() as conn:
+            for member in chosen:
+                conn.execute(
+                    "INSERT INTO role_members(role_id, session_id, chat_address, joined_at, last_assigned_at) "
+                    "VALUES(?,?,?,?,?) "
+                    "ON CONFLICT(role_id, session_id) DO UPDATE SET last_assigned_at=excluded.last_assigned_at",
+                    (
+                        role_id,
+                        member["session_id"],
+                        member["chat_address"],
+                        member["joined_at"] or now,
+                        now,
+                    ),
+                )
+        return chosen
 
     # ------------------------------------------------------------------ roles
     def get_role(self, role_id: str) -> Optional[Dict[str, Any]]:
@@ -889,14 +1156,29 @@ class Database:
         return result
 
     def resolve_recipient(self, to_agent: str) -> Tuple[str, Optional[Dict[str, Any]]]:
-        """Resolve an address, including the legacy ``coordinator`` alias.
-
-        The alias is resolved to the most recently active Claude Code session at
-        send time, so a stale row can never capture every message.
-        """
+        """Resolve an address, including chat_address and the legacy ``coordinator`` alias."""
         exact = self.get_agent(to_agent)
         if exact:
             return to_agent, exact
+
+        # Direct per-chat address (e.g. gemini-a1b2c3d4) stored on a session.
+        with self.get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM sessions WHERE chat_address=? ORDER BY last_seen DESC LIMIT 1",
+                (to_agent,),
+            ).fetchone()
+        if row:
+            sess = dict(row)
+            return to_agent, {
+                "agent_id": to_agent,
+                "session_id": sess["session_id"],
+                "framework": sess.get("harness") or "generic",
+                "doorbell_type": sess.get("doorbell_type") or "file",
+                "doorbell_target": sess.get("doorbell_target") or "",
+                "pid": sess.get("pid"),
+                "host": sess.get("host"),
+                "last_seen": sess.get("last_seen"),
+            }
 
         # A session id is an endpoint, not an identity. Resolve it to its agent.
         session = self.get_session(to_agent)
@@ -929,6 +1211,7 @@ class Database:
         idempotency_key: Optional[str] = None,
         sender_verified: bool = False,
         trust: str = TRUST_UNVERIFIED,
+        routed_role: Optional[str] = None,
     ) -> Dict[str, Any]:
         now = time.time()
         expires_at = now + (ttl if ttl is not None else DEFAULT_MESSAGE_TTL_SECONDS)
@@ -946,8 +1229,8 @@ class Database:
                     INSERT INTO messages (
                         message_id, conversation_id, from_agent, to_agent, topic,
                         content, status, sender_verified, trust, attempts,
-                        idempotency_key, created_at, expires_at
-                    ) VALUES (?,?,?,?,?,?,?,?,?,0,?,?,?)
+                        idempotency_key, created_at, expires_at, routed_role
+                    ) VALUES (?,?,?,?,?,?,?,?,?,0,?,?,?,?)
                     """,
                     (
                         message_id,
@@ -962,6 +1245,7 @@ class Database:
                         idempotency_key,
                         now,
                         expires_at,
+                        routed_role,
                     ),
                 )
         except sqlite3.IntegrityError:
@@ -1099,18 +1383,16 @@ class Database:
         unread_only: bool = True,
         mark_read: bool = True,
         limit: int = 10,
+        extra_addresses: Optional[Sequence[str]] = None,
     ) -> List[Dict[str, Any]]:
         now = time.time()
         limit = max(1, min(int(limit), 100))
-        session_ids = self.session_ids_for(agent_name)
-        if session_ids:
-            recipient_clause = "to_agent=? OR to_agent IN (%s)" % ",".join(
-                "?" * len(session_ids)
-            )
-            recipient_params = [agent_name] + session_ids
-        else:
-            recipient_clause = "to_agent=?"
-            recipient_params = [agent_name]
+        addrs: List[str] = []
+        for a in [agent_name] + list(extra_addresses or []) + self.session_ids_for(agent_name):
+            if a and a not in addrs:
+                addrs.append(a)
+        recipient_clause = "to_agent IN (%s)" % ",".join("?" * len(addrs))
+        recipient_params = addrs
 
         with self.get_connection() as conn:
             if unread_only:

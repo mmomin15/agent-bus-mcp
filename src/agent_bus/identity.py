@@ -260,15 +260,29 @@ def resolve(
     )
 
 
-def ephemeral_id(
+def chat_address(
     harness: str, session_id: Optional[str] = None, cwd: Optional[str] = None
 ) -> str:
-    """Session-derived id used until a human claims an identity."""
+    """Stable per-chat bus address assigned automatically at startup.
+
+    Antigravity chats receive ``gemini-<first 8 of conversation id>``; Claude
+    and other harnesses keep ``<harness>-<workspace-slug>-<first 8>``.
+    """
     cwd = str(cwd or os.getcwd())
     fingerprint = re.sub(r"[^A-Za-z0-9]", "", session_id or "")[:8]
     if not fingerprint:
         fingerprint = "%x" % os.getpid()
-    return "%s-%s-%s" % (harness or "generic", _slug(Path(cwd).name), fingerprint)
+    norm = (harness or "generic").strip().lower()
+    if norm == "antigravity":
+        return "gemini-%s" % fingerprint
+    return "%s-%s-%s" % (norm, _slug(Path(cwd).name), fingerprint)
+
+
+def ephemeral_id(
+    harness: str, session_id: Optional[str] = None, cwd: Optional[str] = None
+) -> str:
+    """Session-derived id used until a human claims a role."""
+    return chat_address(harness, session_id, cwd)
 
 
 def _stable(
