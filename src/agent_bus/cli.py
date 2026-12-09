@@ -384,16 +384,36 @@ def cmd_identity_claim(args: argparse.Namespace, db: Database) -> int:
     session_id = args.session_id or _default_session_id(harness)
     db.set_claim(session_id, agent_id)
 
+    effective_fw = args.framework or harness
+    doorbell_type = (
+        "claude"
+        if effective_fw in ("claude", "claude-code")
+        else effective_fw
+        if effective_fw in ("antigravity", "dsh", "codex", "cursor")
+        else "file"
+    )
+    doorbell_target = str(
+        Path.home() / ".agent-bus" / "doorbells" / ("%s.bell" % agent_id)
+    )
     if args.name or args.framework:
         identity.set_identity(agent_id, args.name, agent_id, args.framework)
     if not db.get_agent(agent_id):
         db.register_agent(
             agent_id,
-            framework=args.framework or harness,
+            framework=effective_fw,
+            doorbell_type=doorbell_type,
+            doorbell_target=doorbell_target,
             display_name=args.name or None,
             role=args.role or None,
             ephemeral=False,
         )
+    db.register_session(
+        session_id=session_id,
+        agent_id=agent_id,
+        harness=effective_fw,
+        doorbell_type=doorbell_type,
+        doorbell_target=doorbell_target,
+    )
 
     if args.remember == "workspace":
         path = identity.use_in_workspace(agent_id, workspace)
