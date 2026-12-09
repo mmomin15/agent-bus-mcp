@@ -6,10 +6,13 @@ advertises live sessions in ``~/.claude/sessions/<pid>.json``). Because the
 raw socket wire format is private and version-sensitive, this driver:
 
 1. always writes the durable file doorbell first,
-2. tries the native authenticated UDS when both socket and token are present,
+2. tries the native authenticated UDS when both socket and token are present
+   for the target session,
 3. when opted in via ``AGENT_BUS_CLAUDE_CLI_FALLBACK=1``, sends a sanitized
    static wake nudge (never untrusted peer message content) via a locked-down
-   one-shot ``claude -p`` ``SendMessage`` relay, and
+   one-shot ``claude -p`` ``SendMessage`` relay, verifying from structured
+   ``stream-json`` output that ``SendMessage`` actually succeeded to the exact
+   target, and
 4. reports honestly whether the push succeeded.
 """
 
@@ -25,7 +28,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
-from ..platform_info import HAS_AF_UNIX, socket_search_dirs
+from ..platform_info import HAS_AF_UNIX
 from ..security import fence_peer_message
 from .base import DoorbellResult
 from .file_touch import FileTouchDoorbell
@@ -35,6 +38,7 @@ CLAUDE_CLI_FALLBACK_ENV = "AGENT_BUS_CLAUDE_CLI_FALLBACK"
 DEFAULT_RELAY_MODEL = "haiku"
 RELAY_TIMEOUT_SECONDS = 45.0
 _SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9_.:-]")
+_SAFE_TARGET_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,256}$")
 
 
 def _pid_alive(pid: int) -> bool:
@@ -100,6 +104,58 @@ def _build_wake_nudge(agent_info: Dict[str, Any]) -> str:
     )
 
 
+def _verify_send_message_stream(stdout: str, expected_target: str) -> Optional[str]:
+    """Verify ``claude -p --output-format stream-json --verbose`` called SendMessage cleanly.
+
+    Returns ``None`` on verified success, or an error string otherwise.
+    """
+    matched_ids = set()
+    succeeded = False
+    saw_event = False
+    for raw_line in (stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        saw_event = True
+        if event.get("type") == "result" and event.get("is_error") is True:
+            return "claude-cli relay reported an error result"
+        msg = event.get("message")
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "tool_use" and block.get("name") == "SendMessage":
+                inp = block.get("input")
+                if isinstance(inp, dict) and inp.get("to") == expected_target:
+                    bid = block.get("id")
+                    if isinstance(bid, str) and bid:
+                        matched_ids.add(bid)
+            elif btype == "tool_result":
+                tid = block.get("tool_use_id")
+                if tid in matched_ids:
+                    if block.get("is_error") is True:
+                        return "SendMessage tool returned an error"
+                    succeeded = True
+    if not saw_event:
+        return "claude-cli relay returned no stream-json events"
+    if not matched_ids:
+        return "claude-cli relay did not call SendMessage for target"
+    if not succeeded:
+        return "SendMessage tool call had no successful tool_result"
+    return None
+
+
 def _send_via_claude_cli(target: str, wake_nudge: str) -> DoorbellResult:
     """Opt-in wake relay via locked-down ``claude -p`` + ``SendMessage`` tool."""
     if os.environ.get(CLAUDE_CLI_FALLBACK_ENV, "0") != "1":
@@ -108,6 +164,13 @@ def _send_via_claude_cli(target: str, wake_nudge: str) -> DoorbellResult:
             pushed=False,
             method="file",
             error="claude-cli fallback disabled (set %s=1 to enable)" % CLAUDE_CLI_FALLBACK_ENV,
+        )
+    if not _SAFE_TARGET_RE.match(target or ""):
+        return DoorbellResult(
+            ok=True,
+            pushed=False,
+            method="file",
+            error="claude-cli refused unsafe target",
         )
     claude_bin = shutil.which("claude")
     if not claude_bin:
@@ -135,7 +198,8 @@ def _send_via_claude_cli(target: str, wake_nudge: str) -> DoorbellResult:
         "",
         "--no-session-persistence",
         "--output-format",
-        "json",
+        "stream-json",
+        "--verbose",
     ]
     try:
         with tempfile.TemporaryDirectory(prefix="agent-bus-relay-") as workdir:
@@ -162,29 +226,9 @@ def _send_via_claude_cli(target: str, wake_nudge: str) -> DoorbellResult:
             method="file",
             error="claude-cli relay exited %d: %s" % (proc.returncode, detail),
         )
-    try:
-        resp = json.loads(proc.stdout or "")
-    except ValueError:
-        return DoorbellResult(
-            ok=True,
-            pushed=False,
-            method="file",
-            error="claude-cli relay returned non-JSON output",
-        )
-    if not isinstance(resp, dict) or resp.get("is_error") is True:
-        return DoorbellResult(
-            ok=True,
-            pushed=False,
-            method="file",
-            error="claude-cli relay reported an error",
-        )
-    if resp.get("num_turns", 1) < 1:
-        return DoorbellResult(
-            ok=True,
-            pushed=False,
-            method="file",
-            error="claude-cli relay did not execute any tool turn",
-        )
+    err = _verify_send_message_stream(proc.stdout or "", target)
+    if err:
+        return DoorbellResult(ok=True, pushed=False, method="file", error=err)
     return DoorbellResult(ok=True, pushed=True, method="claude-cli")
 
 
@@ -215,7 +259,7 @@ class ClaudeDoorbell(FileTouchDoorbell):
         uds_error: Optional[str] = None
 
         # Authenticated UDS fast path: only send raw UDS frames when a token is
-        # present (or no CLI target exists and caller explicitly bound a socket).
+        # present.
         if has_live_sock and token:
             payload = fence_peer_message(
                 from_agent=str(agent_info.get("from_agent") or "agent-bus"),
@@ -278,7 +322,13 @@ class ClaudeDoorbell(FileTouchDoorbell):
                 try:
                     data = json.loads(text)
                     if isinstance(data, dict):
-                        return data.get("socket"), data.get("token"), data.get("peer_name")
+                        # Never accept an unverified peer_name string directly
+                        # from doorbell_target (any bus agent can write it via
+                        # bus_register); resolve only via exact session lookup.
+                        sock = data.get("socket")
+                        tok = data.get("token")
+                        if sock:
+                            return str(sock), (str(tok) if tok else None), None
                 except (ValueError, TypeError):
                     pass
             if text.endswith(".sock") and os.path.exists(text):
@@ -288,9 +338,6 @@ class ClaudeDoorbell(FileTouchDoorbell):
                     return text, env_token, None
                 return text, None, None
 
-        # The caller's own socket is only a valid fallback when the recipient
-        # really is a Claude session. Otherwise a generic agent whose name
-        # happens to contain "claude" would receive into the sender's session.
         framework = str(agent_info.get("framework") or "").lower()
         doorbell_type = str(agent_info.get("doorbell_type") or "").lower()
         explicit_claude = "claude" in framework or doorbell_type in (
@@ -300,34 +347,18 @@ class ClaudeDoorbell(FileTouchDoorbell):
         if not explicit_claude:
             return None, None, None
 
+        recipient_sid = str(agent_info.get("session_id") or "").strip() or None
+        env_sid = (os.environ.get("CLAUDE_CODE_SESSION_ID") or "").strip()
         env_sock = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET")
         env_token = os.environ.get("CLAUDE_CODE_MESSAGING_TOKEN")
-        if env_sock and os.path.exists(env_sock):
+        # Only use the caller's own env socket when the recipient's session_id
+        # explicitly matches CLAUDE_CODE_SESSION_ID (never misroute to self).
+        if recipient_sid and env_sid and recipient_sid == env_sid and env_sock and os.path.exists(env_sock):
             return env_sock, env_token, None
 
-        reg_sock, reg_name = _lookup_claude_session(
-            str(agent_info.get("session_id") or "").strip() or None
-        )
+        # Exact live session lookup in ~/.claude/sessions/<pid>.json.
+        reg_sock, reg_name = _lookup_claude_session(recipient_sid)
         if reg_sock or reg_name:
             return reg_sock, None, reg_name
-
-        # Probe known socket directories, newest first.
-        for directory in socket_search_dirs():
-            if not directory.exists():
-                continue
-            sockets = sorted(
-                directory.glob("*.sock"),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
-            for path in sockets:
-                try:
-                    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                    probe.settimeout(0.5)
-                    probe.connect(str(path))
-                    probe.close()
-                    return str(path), env_token, None
-                except OSError:
-                    continue
 
         return None, None, None

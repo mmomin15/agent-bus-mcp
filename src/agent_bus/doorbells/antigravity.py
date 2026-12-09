@@ -35,13 +35,9 @@ from .tmux_wake import ring_via_tmux
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
-def _fifo_candidates(agent_id: str, session_id: Optional[str]) -> List[Path]:
+def _fifo_candidates(agent_id: str) -> List[Path]:
     base = Path.home() / ".agent-bus" / "doorbells"
-    paths: List[Path] = []
-    if session_id:
-        paths.append(base / ("%s.fifo" % session_id))
-    paths.append(base / ("%s.fifo" % agent_id))
-    return paths
+    return [base / ("%s.fifo" % agent_id)]
 
 
 def _ring_fifo(fifo_path: Path) -> Optional[DoorbellResult]:
@@ -75,9 +71,10 @@ def _ring_fifo(fifo_path: Path) -> Optional[DoorbellResult]:
 def _is_loopback_address(ls_addr: str) -> bool:
     try:
         parsed = urllib.parse.urlsplit("http://%s" % ls_addr)
+        port = parsed.port
     except ValueError:
         return False
-    return (parsed.hostname or "").lower() in _LOOPBACK_HOSTS and parsed.port is not None
+    return (parsed.hostname or "").lower() in _LOOPBACK_HOSTS and port is not None
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -161,7 +158,6 @@ def _spawn_via_conversation_service(
 class AntigravityDoorbell(FileTouchDoorbell):
     def ring(self, agent_info: Dict[str, Any], message_content: str) -> DoorbellResult:
         agent_id = str(agent_info.get("agent_id") or "antigravity")
-        session_id = str(agent_info.get("session_id") or "").strip() or None
         base = super().ring(agent_info, message_content)
 
         if base.ok:
@@ -171,7 +167,7 @@ class AntigravityDoorbell(FileTouchDoorbell):
 
         fifo_error: Optional[str] = None
         if HAS_FIFO:
-            for fifo_path in _fifo_candidates(agent_id, session_id):
+            for fifo_path in _fifo_candidates(agent_id):
                 res = _ring_fifo(fifo_path)
                 if res is not None:
                     if res.pushed:

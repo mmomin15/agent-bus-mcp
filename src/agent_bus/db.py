@@ -580,6 +580,15 @@ class Database:
             ).fetchone()
         return dict(row) if row else None
 
+    def rebind_session_agent(self, session_id: str, agent_id: str) -> bool:
+        """Update only ``agent_id`` on an existing session, preserving its endpoint and pid."""
+        with self.get_connection() as conn:
+            cur = conn.execute(
+                "UPDATE sessions SET agent_id=? WHERE session_id=?",
+                (agent_id, session_id),
+            )
+            return cur.rowcount > 0
+
     def list_sessions(
         self, agent_id: Optional[str] = None, ttl: float = DEFAULT_AGENT_TTL_SECONDS
     ) -> List[Dict[str, Any]]:

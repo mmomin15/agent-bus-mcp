@@ -99,11 +99,12 @@ session from `doorbell_target`, `CLAUDE_CODE_MESSAGING_SOCKET`, or an exact
 - Opt-in CLI relay (`AGENT_BUS_CLAUDE_CLI_FALLBACK=1`, disabled by default):
   when no UDS token is present (for example, a non-Claude sender such as
   Antigravity messaging a live Claude panel) or UDS fails, the driver runs a
-  locked-down one-shot `claude -p --tools ToolSearch,SendMessage --strict-mcp-config --setting-sources "" --no-session-persistence --output-format json`
-  relay inside a private temp directory. Only a short sanitized wake nudge
-  (never untrusted message text) is sent; the recipient reads the real message
-  from SQLite via `bus_inbox`. Override the relay model with
-  `AGENT_BUS_CLAUDE_RELAY_MODEL=<model>` (default `haiku`).
+  locked-down one-shot `claude -p --tools ToolSearch,SendMessage --strict-mcp-config --setting-sources "" --no-session-persistence --output-format stream-json --verbose`
+  relay inside a private temp directory, verifying from structured tool events
+  that `SendMessage` actually succeeded to the exact target. Only a short
+  sanitized wake nudge (never untrusted message text) is sent; the recipient
+  reads the real message from SQLite via `bus_inbox`. Override the relay model
+  with `AGENT_BUS_CLAUDE_RELAY_MODEL=<model>` (default `haiku`).
 
 The receipt tells you which path succeeded:
 

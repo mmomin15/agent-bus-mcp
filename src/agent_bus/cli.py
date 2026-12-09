@@ -258,22 +258,35 @@ def _detect_harness() -> str:
     return "generic"
 
 
-def _default_session_id(harness: str) -> str:
+def _env_session_id(harness: str) -> Optional[str]:
+    """Return the real session id from harness env vars, or None if absent."""
     harness = (harness or "").lower()
     if harness in ("claude", "claude-code"):
-        return os.environ.get("CLAUDE_CODE_SESSION_ID") or "claude-%x" % os.getpid()
+        return os.environ.get("CLAUDE_CODE_SESSION_ID") or None
     if harness == "antigravity":
         return (
             os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
             or os.environ.get("AGY_SESSION_ID")
-            or "antigravity-%x" % os.getpid()
+            or None
         )
     if harness == "dsh":
-        return os.environ.get("DSH_SESSION_ID") or "dsh-%x" % os.getpid()
+        return os.environ.get("DSH_SESSION_ID") or None
     if harness == "codex":
-        return os.environ.get("CODEX_SESSION_ID") or "codex-%x" % os.getpid()
+        return os.environ.get("CODEX_SESSION_ID") or None
     if harness == "cursor":
-        return os.environ.get("CURSOR_SESSION_ID") or "cursor-%x" % os.getpid()
+        return os.environ.get("CURSOR_SESSION_ID") or None
+    return None
+
+
+def _default_session_id(harness: str) -> str:
+    env_sid = _env_session_id(harness)
+    if env_sid:
+        return env_sid
+    harness = (harness or "").lower()
+    if harness in ("claude", "claude-code"):
+        return "claude-%x" % os.getpid()
+    if harness in ("antigravity", "dsh", "codex", "cursor"):
+        return "%s-%x" % (harness, os.getpid())
     return "generic-%x" % os.getpid()
 
 
@@ -382,7 +395,8 @@ def cmd_identity_claim(args: argparse.Namespace, db: Database) -> int:
     if not _require_registered_role(db, agent_id):
         return 1
 
-    session_id = args.session_id or _default_session_id(harness)
+    explicit_or_env_sid = (args.session_id or "").strip() or _env_session_id(harness)
+    session_id = explicit_or_env_sid or _default_session_id(harness)
     db.set_claim(session_id, agent_id)
 
     effective_fw = args.framework or harness
@@ -408,18 +422,21 @@ def cmd_identity_claim(args: argparse.Namespace, db: Database) -> int:
             role=args.role or None,
             ephemeral=False,
         )
-    # Never clobber an existing server-registered session endpoint (e.g. a live
-    # Claude socket+token), never record the short-lived CLI's PID (use pid=0),
-    # and skip synthetic `generic` fallback sessions.
-    if effective_fw != "generic" and db.get_session(session_id) is None:
-        db.register_session(
-            session_id=session_id,
-            agent_id=agent_id,
-            harness=effective_fw,
-            doorbell_type=doorbell_type,
-            doorbell_target=doorbell_target,
-            pid=0,
-        )
+    # Never register synthetic PID-derived fallback session ids (they would
+    # shadow a live session endpoint). On an existing session row, update only
+    # `agent_id` so its live socket/token/pid/harness are preserved.
+    if explicit_or_env_sid:
+        if db.get_session(session_id) is not None:
+            db.rebind_session_agent(session_id, agent_id)
+        elif effective_fw != "generic":
+            db.register_session(
+                session_id=session_id,
+                agent_id=agent_id,
+                harness=effective_fw,
+                doorbell_type=doorbell_type,
+                doorbell_target=doorbell_target,
+                pid=0,
+            )
 
     if args.remember == "workspace":
         path = identity.use_in_workspace(agent_id, workspace)
