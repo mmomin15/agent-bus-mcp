@@ -1273,3 +1273,70 @@ def test_codex_cache_hit_rates_overall_and_recent():
     assert round(overall) == 85 and round(recent) == 80
     assert cs._cache_rates("t", snap(1700, 300))[1] == recent  # unchanged poll keeps the last value
     assert cs._cache_rates("t", {}) is None
+
+
+def test_antigravity_conversation_id_used_by_cli_not_long_running_server(temp_db, clean_env, monkeypatch):
+    from agent_bus import cli, procmap
+
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "conv-chat-2")
+    monkeypatch.setattr(procmap, "lookup", lambda names=("agy",): "conv-procmap-1")
+
+    # Short-lived CLI uses ANTIGRAVITY_CONVERSATION_ID directly.
+    assert cli._detect_harness() == "antigravity"
+    assert cli._default_session_id("antigravity") == "conv-chat-2"
+
+    # Long-running MCP server keeps procmap so nested agy cannot inherit a parent chat's env id.
+    server = MCPServer(db=temp_db)
+    assert server.current_framework == "antigravity"
+    assert server.current_session_id == "conv-procmap-1"
+
+
+def test_listen_wakes_immediately_on_antigravity_fifo(tmp_path, monkeypatch, capsys):
+    import argparse
+
+    from agent_bus import cli
+    from agent_bus.doorbells.antigravity import AntigravityDoorbell, _ring_fifo
+    from agent_bus.platform_info import HAS_FIFO
+
+    if not HAS_FIFO:
+        pytest.skip("FIFO unavailable")
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    db = Database(db_path=str(tmp_path / "bus.db"))
+    db.register_agent("reviewer", framework="antigravity", doorbell_type="antigravity")
+
+    args = argparse.Namespace(agent="reviewer", timeout=5.0, as_json=True, no_fifo=False)
+    rc_holder = []
+
+    def run_listener():
+        rc_holder.append(cli.cmd_listen(args, db))
+
+    listener = threading.Thread(target=run_listener, daemon=True)
+    listener.start()
+
+    fifo = tmp_path / ".agent-bus" / "doorbells" / "reviewer.fifo"
+    deadline = time.monotonic() + 2.0
+    while not fifo.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert fifo.exists()
+
+    t0 = time.monotonic()
+    db.send_message(from_agent="author", to_agent="reviewer", content="FIFO wake check")
+    res = AntigravityDoorbell().ring(
+        {"agent_id": "reviewer", "from_agent": "author", "topic": "review", "message_id": "m9"},
+        "FIFO wake check",
+    )
+    listener.join(timeout=2.0)
+    elapsed = time.monotonic() - t0
+
+    assert res.ok is True and res.pushed is True and res.method == "fifo"
+    assert rc_holder == [0]
+    assert elapsed < 0.8
+    out = json.loads(capsys.readouterr().out)
+    assert len(out) == 1 and out[0]["content"] == "FIFO wake check"
+
+    # Regular files at *.fifo must be rejected rather than reported as pushed.
+    regular = tmp_path / "fake.fifo"
+    regular.write_text("not a fifo", encoding="utf-8")
+    bad = _ring_fifo(regular)
+    assert bad is not None and bad.pushed is False and "not a FIFO" in (bad.error or "")

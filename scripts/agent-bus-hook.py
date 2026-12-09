@@ -136,6 +136,7 @@ def session_id_for(harness: str, payload: Dict[str, Any]) -> str:
     if harness == "antigravity":
         return str(
             payload.get("conversationId")
+            or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
             or os.environ.get("AGY_SESSION_ID")
             or "antigravity-%x" % os.getpid()
         )

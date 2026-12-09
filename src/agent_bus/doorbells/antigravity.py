@@ -9,14 +9,43 @@ adapter), not by this driver.
 from __future__ import annotations
 
 import os
+import stat
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from ..platform_info import HAS_FIFO
 from .base import DoorbellResult
 from .file_touch import FileTouchDoorbell
 from .herdr_wake import ring_via_herdr
 from .tmux_wake import ring_via_tmux
+
+
+def _ring_fifo(fifo_path: Path, base_ok: bool = True) -> Optional[DoorbellResult]:
+    try:
+        st = os.stat(str(fifo_path))
+    except OSError:
+        return None
+    if not stat.S_ISFIFO(st.st_mode):
+        return DoorbellResult(
+            ok=base_ok,
+            pushed=False,
+            method="file",
+            error="doorbell path is not a FIFO: %s" % fifo_path,
+        )
+    try:
+        fd = os.open(str(fifo_path), os.O_WRONLY | os.O_NONBLOCK)
+        try:
+            os.write(fd, b"WAKE\n")
+        finally:
+            os.close(fd)
+        return DoorbellResult(ok=True, pushed=True, method="fifo")
+    except OSError as exc:
+        return DoorbellResult(
+            ok=base_ok,
+            pushed=False,
+            method="file",
+            error="fifo wake failed: %s" % exc,
+        )
 
 
 class AntigravityDoorbell(FileTouchDoorbell):
@@ -38,20 +67,7 @@ class AntigravityDoorbell(FileTouchDoorbell):
             )
 
         fifo_path = Path.home() / ".agent-bus" / "doorbells" / ("%s.fifo" % agent_id)
-        if not fifo_path.exists():
-            return DoorbellResult(ok=base.ok, pushed=False, method="file")
-
-        try:
-            fd = os.open(str(fifo_path), os.O_WRONLY | os.O_NONBLOCK)
-            try:
-                os.write(fd, b"WAKE\n")
-            finally:
-                os.close(fd)
-            return DoorbellResult(ok=True, pushed=True, method="fifo")
-        except OSError as exc:
-            return DoorbellResult(
-                ok=base.ok,
-                pushed=False,
-                method="file",
-                error="fifo wake failed: %s" % exc,
-            )
+        res = _ring_fifo(fifo_path, base_ok=base.ok)
+        if res is not None:
+            return res
+        return DoorbellResult(ok=base.ok, pushed=False, method="file")

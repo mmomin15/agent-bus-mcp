@@ -6,10 +6,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import select
+import stat
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 
 _current_dir = Path(__file__).resolve().parent
 _src_dir = _current_dir.parent
@@ -27,7 +29,7 @@ from agent_bus.constants import (  # noqa: E402
 )
 from agent_bus.db import Database  # noqa: E402
 from agent_bus.doorbells import DoorbellManager  # noqa: E402
-from agent_bus.platform_info import capabilities  # noqa: E402
+from agent_bus.platform_info import HAS_FIFO, capabilities  # noqa: E402
 from agent_bus.security import load_token, save_token  # noqa: E402
 
 
@@ -261,7 +263,11 @@ def _default_session_id(harness: str) -> str:
     if harness in ("claude", "claude-code"):
         return os.environ.get("CLAUDE_CODE_SESSION_ID") or "claude-%x" % os.getpid()
     if harness == "antigravity":
-        return os.environ.get("AGY_SESSION_ID") or "antigravity-%x" % os.getpid()
+        return (
+            os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+            or os.environ.get("AGY_SESSION_ID")
+            or "antigravity-%x" % os.getpid()
+        )
     if harness == "dsh":
         return os.environ.get("DSH_SESSION_ID") or "dsh-%x" % os.getpid()
     if harness == "codex":
@@ -732,24 +738,124 @@ def cmd_stats(args: argparse.Namespace, db: Database) -> int:
     return 0
 
 
+def _resolve_listen_agent(args: argparse.Namespace, db: Database) -> Optional[str]:
+    if args.agent:
+        return args.agent
+    env_id = (os.environ.get("AGENT_BUS_AGENT_ID") or "").strip()
+    if env_id:
+        return env_id
+    harness = _detect_harness()
+    session_id = _default_session_id(harness)
+    claimed = db.get_claim(session_id)
+    return claimed or None
+
+
+def _print_listen_messages(messages: List[Dict[str, Any]], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(messages, ensure_ascii=False, indent=2), flush=True)
+        return
+    for message in messages:
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(message["created_at"]))
+        print(
+            "\n[%s] from=%s topic=%s trust=%s at=%s"
+            % (message["message_id"][:8], message["from"], message["topic"], message["trust"], stamp),
+            flush=True,
+        )
+        print(message["content"], flush=True)
+
+
+def _open_listen_fifo(fifo_path: Path) -> tuple[int, int, bool]:
+    """Ensure ``fifo_path`` is a FIFO and open non-blocking read + sentinel write fds."""
+    fifo_path.parent.mkdir(parents=True, exist_ok=True)
+    created = False
+    if fifo_path.exists():
+        if not stat.S_ISFIFO(os.stat(str(fifo_path)).st_mode):
+            raise OSError("not a FIFO: %s" % fifo_path)
+    else:
+        os.mkfifo(str(fifo_path), 0o600)
+        created = True
+    read_fd = os.open(str(fifo_path), os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        write_fd = os.open(str(fifo_path), os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        os.close(read_fd)
+        raise
+    return read_fd, write_fd, created
+
+
 def cmd_listen(args: argparse.Namespace, db: Database) -> int:
-    agent_id = args.agent
-    print("👂 Listening for [%s] (timeout %.0fs)..." % (agent_id, args.timeout), flush=True)
-    start = time.time()
-    while time.time() - start < args.timeout:
-        messages = db.fetch_inbox(agent_id, unread_only=True, mark_read=True, limit=DEFAULT_INBOX_LIMIT)
-        if messages:
-            for message in messages:
-                stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(message["created_at"]))
-                print(
-                    "\n🔔 [%s] from=%s topic=%s trust=%s at=%s"
-                    % (message["message_id"][:8], message["from"], message["topic"], message["trust"], stamp),
-                    flush=True,
-                )
-                print(message["content"], flush=True)
-            return 0
-        time.sleep(0.2)
-    print("⏰ Listen timeout.")
+    agent_id = _resolve_listen_agent(args, db)
+    if not agent_id:
+        print(
+            "No --agent specified and no claimed identity found for this session.",
+            file=sys.stderr,
+        )
+        return 2
+
+    as_json = bool(getattr(args, "as_json", False))
+    use_fifo = HAS_FIFO and not bool(getattr(args, "no_fifo", False))
+    if not as_json:
+        mode = "fifo" if use_fifo else "poll"
+        print(
+            "Listening for [%s] (mode=%s, timeout=%.0fs)..."
+            % (agent_id, mode, args.timeout),
+            flush=True,
+        )
+
+    fifo_path = Path.home() / ".agent-bus" / "doorbells" / ("%s.fifo" % agent_id)
+    read_fd: Optional[int] = None
+    write_fd: Optional[int] = None
+    created_fifo = False
+
+    try:
+        if use_fifo:
+            try:
+                read_fd, write_fd, created_fifo = _open_listen_fifo(fifo_path)
+            except OSError:
+                use_fifo = False
+
+        deadline = time.monotonic() + max(0.0, float(args.timeout))
+        while True:
+            messages = db.fetch_inbox(
+                agent_id, unread_only=True, mark_read=True, limit=DEFAULT_INBOX_LIMIT
+            )
+            if messages:
+                _print_listen_messages(messages, as_json)
+                return 0
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+
+            if read_fd is not None:
+                wait_s = min(remaining, 2.0)
+                ready, _, _ = select.select([read_fd], [], [], wait_s)
+                if ready:
+                    try:
+                        os.read(read_fd, 4096)
+                    except OSError:
+                        pass
+            else:
+                time.sleep(min(remaining, 0.2))
+    finally:
+        if write_fd is not None:
+            try:
+                os.close(write_fd)
+            except OSError:
+                pass
+        if read_fd is not None:
+            try:
+                os.close(read_fd)
+            except OSError:
+                pass
+        if created_fifo:
+            try:
+                fifo_path.unlink()
+            except OSError:
+                pass
+
+    if not as_json:
+        print("Listen timeout.", flush=True)
     return 1
 
 
@@ -879,9 +985,11 @@ def main() -> None:
     p_call.add_argument("--json", dest="json_args", default="", help="argument object as JSON")
     p_call.add_argument("--list", action="store_true", help="list tools and their arguments")
 
-    p_listen = sub.add_parser("listen", help="Block until a message arrives")
-    p_listen.add_argument("--agent", required=True)
+    p_listen = sub.add_parser("listen", help="Block until a message arrives (FIFO-backed when available)")
+    p_listen.add_argument("--agent", default="", help="Agent/role id (defaults to AGENT_BUS_AGENT_ID or session claim)")
     p_listen.add_argument("--timeout", type=float, default=600.0)
+    p_listen.add_argument("--json", dest="as_json", action="store_true", help="Emit received messages as JSON")
+    p_listen.add_argument("--no-fifo", action="store_true", help="Disable FIFO wakeups and use DB polling only")
 
     args = parser.parse_args()
     db = Database()
