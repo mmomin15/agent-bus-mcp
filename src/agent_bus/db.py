@@ -724,14 +724,16 @@ class Database:
         if last_seen and (now - last_seen) <= ttl:
             return True
         host = sess.get("host")
+        # Antigravity conversations share the host app's PID, and the procmap
+        # entry keyed by that PID names whichever conversation last wrote it.
+        # Neither shows that a specific chat is still open, so Antigravity
+        # sessions are live only by last_seen TTL.
+        if sess.get("harness") == "antigravity":
+            return False
         if host in (None, "", socket.gethostname()):
-            # Antigravity conversations share the host app's PID, so a live
-            # PID does not mean a specific closed chat is still open; rely on
-            # last_seen TTL for Antigravity sessions.
-            if sess.get("harness") != "antigravity":
-                pid = sess.get("pid")
-                if pid and _pid_alive(int(pid)):
-                    return True
+            pid = sess.get("pid")
+            if pid and _pid_alive(int(pid)):
+                return True
             if procmap.find_by_session(session_id):
                 return True
         return False

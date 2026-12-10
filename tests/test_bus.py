@@ -1809,6 +1809,34 @@ def test_role_group_queue_routing_fanout_and_direct_address(temp_db, monkeypatch
     assert all(m["live"] is True for m in rev["members"])
 
 
+def test_antigravity_member_stale_despite_procmap_entry_for_shared_pid(temp_db, monkeypatch):
+    import os
+
+    from agent_bus import procmap
+
+    # The shared agy process is alive and its procmap entry still names the
+    # closed conversation; that must not make the closed chat a live member.
+    temp_db.register_session(
+        "closed-chat-1111", "reviewer", "antigravity", "antigravity", pid=os.getpid(), chat_address="gemini-closedc1"
+    )
+    temp_db.claim_role("closed-chat-1111", "reviewer", "gemini-closedc1")
+    with temp_db.get_connection() as conn:
+        conn.execute("UPDATE sessions SET last_seen=last_seen-100000 WHERE session_id='closed-chat-1111'")
+    monkeypatch.setattr(
+        procmap, "find_by_session", lambda sid: {"session_id": sid, "start": "x", "tmux": None, "state": None}
+    )
+
+    assert temp_db.is_session_live("closed-chat-1111") is False
+    [member] = temp_db.role_members("reviewer")
+    assert member["live"] is False
+
+    # A new chat claiming the role takes it over instead of joining beside the closed one.
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "dddd4444-0000")
+    res = MCPServer(db=temp_db)._tool_bus_set_identity({"agent_id": "reviewer", "scope": "session"})
+    assert res["action"] == "taken_over"
+    assert [m["chat_address"] for m in res["members"]] == ["gemini-dddd4444"]
+
+
 def test_stale_role_unread_mail_handed_to_next_claimant(temp_db, monkeypatch):
     # Reproduce 2026-12-09: old reviewer chat goes stale with unread mail waiting.
     temp_db.register_session(
